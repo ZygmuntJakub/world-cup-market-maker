@@ -1,0 +1,30 @@
+[txline]
+# Guest JWT from POST /auth/guest/start
+jwt       = "YOUR_JWT_TOKEN"
+# Activated token from POST /api/token/activate (after on-chain subscribe)
+api_token = "YOUR_API_TOKEN"
+# Use txline-dev.txodds.com for devnet, txline.txodds.com for mainnet
+base_url  = "https://txline-dev.txodds.com"
+
+[solana]
+keypair_path = "~/.config/solana/id.json"
+rpc_url      = "https://api.devnet.solana.com"
+
+[risk]
+capital_usdc         = 1000.0
+max_exposure_pct     = 0.10
+yellow_threshold_pct = 0.70
+red_threshold_pct    = 0.90
+circuit_breaker_pct  = 0.20
+
+[quoting]
+base_spread          = 0.02
+post_goal_mult       = 3.0
+endgame_mult         = 1.5
+quote_refresh_secs   = 5
+offer_expiry_secs    = 30
+divergence_threshold = 0.05
+divergence_mult      = 2.0
+
+[web]
+port = 3000
