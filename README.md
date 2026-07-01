@@ -1,0 +1,193 @@
+# World Cup In-Play Market Maker
+
+An autonomous market-making bot for World Cup matches, built for the TxODDS
+**Trading Tools and Agents** hackathon (TxLINE track). It ingests TxLINE's
+live odds and score streams, prices every outcome with its own Poisson model,
+quotes bid/ask spreads that widen and tighten with match volatility, and
+tracks position risk in real time — fully unattended, no human input after
+launch.
+
+A seeded simulated counterparty ("taker") trades against the bot's quotes so
+a recorded match can be replayed later and still show a live, working system
+even after the tournament has ended.
+
+## How it works
+
+```
+TxLINE SSE (/api/odds/stream, /api/scores/stream)
+        │
+        ▼
+   engine.rs  ── recomputes on every event, keyed by event timestamp
+        │           (deterministic: no wall-clock dependency)
+        ├──▶ model.rs     Poisson fair-value engine (λ estimation, score-state
+        │                 adjustment, extra time / penalties handling)
+        ├──▶ quoting.rs   bid/ask spread = base × entropy × danger × phase ×
+        │                 divergence multipliers
+        ├──▶ position.rs  per-leg P&L, VWAP, worst-case exposure, risk gate
+        └──▶ taker.rs     simulated counterparty, seeded RNG, hits live quotes
+        │
+        ▼
+   api.rs  (axum)     read-only REST API over the live engine state
+```
+
+Because the engine's timing is driven entirely by event timestamps (not
+`SystemTime::now()`), replaying a recorded match reproduces the exact same
+quotes and trade sequence as the original live run — the demo is fully
+reproducible.
+
+## Quick start
+
+```bash
+cp config.toml.example config.toml
+# fill in [txline] jwt / api_token — see "Getting TxLINE credentials" below
+cargo test                                    # 53 tests
+cargo run -p bot -- --run                     # live: SSE → quotes → API on :3000
+```
+
+### Modes
+
+| Flag | What it does |
+|---|---|
+| `--run` | Live loop: subscribes to TxLINE SSE, prices and quotes every fixture, runs the taker, serves the API. |
+| `--record <dir>` | Captures raw SSE to `<dir>/<fixtureId>_<teams>.ndjson`, one file per match. |
+| `--replay <file>` | Replays a recorded match through the same engine used by `--run`. Prints a live-looking dashboard and keeps the API serving after the match ends, so it stays testable post-tournament. |
+| `--replay-speed <f64>` | `0.0` = no delay (dump instantly), `1.0` = real time, `10.0` = 10× (default `1.0`). |
+| `-c, --config <path>` | Config file path (default `config.toml`). |
+
+### Getting TxLINE credentials
+
+```bash
+cd scripts
+npm install
+npx tsx activate.ts devnet /path/to/solana-keypair.json
+```
+
+This performs the documented activation flow (`POST /auth/guest/start` →
+on-chain `subscribe()` → `POST /api/token/activate`) and writes
+`jwt`/`api_token` to `scripts/txline-tokens.toml` — copy those into
+`config.toml`.
+
+## REST API
+
+Served on `[web] port` (default `3000`) whenever the bot is running in
+`--run` or `--replay` mode.
+
+| Endpoint | Returns |
+|---|---|
+| `GET /health` | `{"status":"ok"}` |
+| `GET /fixtures` | Summary (minute, score, phase, quoting) for every fixture the engine has seen |
+| `GET /fixtures/:id` | Full bid/ask quote for all five legs + exposure, or `404` |
+| `GET /positions` | Portfolio: capital, realized P&L, exposure %, per-fixture net stakes |
+| `GET /dashboard-data` | One aggregate payload (fixtures + full quotes + portfolio) — powers the web dashboard below |
+
+```bash
+curl localhost:3000/fixtures
+curl localhost:3000/fixtures/18172469
+curl localhost:3000/positions
+```
+
+## Web dashboard
+
+A React + Tailwind dashboard lives in `dashboard/` and is served by the bot
+itself at `/` — no separate hosting, same-origin API calls, works against
+both `--run` and `--replay`.
+
+```bash
+cd dashboard
+npm install
+npm run build     # builds straight into ../crates/bot/static
+```
+
+Then `cargo run -p bot -- --run` (or `--replay`) serves it at
+`http://localhost:3000/`. It polls `/dashboard-data` every 2s and renders a
+card per fixture (bid/ask for all five legs, spread, max loss) plus a
+portfolio bar (capital, realized P&L, exposure %).
+
+For UI iteration, `npm run dev` starts a hot-reloading Vite dev server on
+`:5173` that proxies `/dashboard-data`, `/fixtures`, `/positions`, `/health`
+to a bot running on `:3000` — no CORS setup needed, just run the bot and
+`npm run dev` side by side.
+
+## Pricing model
+
+- **Fair value:** Poisson goal model. Pre-match λ (home/away scoring rate) is
+  estimated by grid search against TxLINE's de-vigged 1X2 odds, then scaled
+  by time remaining and current score state (a losing team's λ is boosted
+  1.3×, a leading team's damped to 0.8×). Extra time uses a 120-minute
+  baseline; penalties fall back to an empirical 51.5/48.5 home edge with
+  O/U 2.5 settled directly from the current score.
+- **Quoting:** half-spread = `base_spread × entropy × danger × phase ×
+  divergence`, capped at 15%. Entropy widens quotes on genuine 3-way
+  uncertainty; a rolling 60s "danger meter" (weighted by shots, corners,
+  high-danger possessions) widens them around goalmouth action; a post-goal
+  blackout (3× default) holds the wide spread for 120s after a goal; a
+  divergence check widens further if the model disagrees with TxLINE's own
+  consensus odds by more than a threshold.
+- **Risk:** each fill is checked against `RiskConfig.max_exposure_pct`
+  before being accepted — `Engine::try_apply_fill` computes the hypothetical
+  worst-case loss across all fixtures and rejects the trade if it would
+  breach the limit, rather than accepting unlimited inventory.
+
+## Config (`config.toml`)
+
+See `config.toml.example` for the full annotated template. Sections:
+`[txline]` (auth), `[risk]` (capital and exposure thresholds), `[quoting]`
+(spread multipliers), `[web]` (API port), `[taker]` (simulated counterparty
+trade probability, stake range, RNG seed).
+
+## Project layout
+
+```
+crates/bot/src/
+├── main.rs      CLI, live loop, record/replay drivers, dashboard printer
+├── engine.rs    wires txline → model/quoting/position per fixture
+├── txline.rs    SSE client, wire → domain type conversion
+├── model.rs     Poisson fair-value engine, danger meter
+├── quoting.rs   bid/ask spread calculation
+├── position.rs  P&L, VWAP, exposure, risk gate
+├── taker.rs     seeded simulated counterparty
+├── api.rs       axum REST API + serves the built dashboard from static/
+├── recorder.rs  NDJSON record/replay
+├── config.rs    TOML config structs
+└── error.rs     BotError
+crates/bot/static/   dashboard build output (generated, gitignored)
+
+dashboard/       React + Vite + Tailwind web dashboard (see below)
+
+scripts/
+├── activate.ts  TxLINE guest-JWT → on-chain subscribe → API token activation
+└── deploy.sh    VPS deploy + systemd unit for `--record`
+```
+
+## Testing
+
+```bash
+cargo test        # 53 tests: Poisson math, quoting multipliers, position
+                   # P&L/risk gating, engine wiring, API endpoints
+```
+
+## TxLINE endpoints used
+
+| Endpoint | Purpose |
+|---|---|
+| `POST /auth/guest/start` | Guest JWT (via `scripts/activate.ts`) |
+| `POST /api/token/activate` | Long-lived API token, after on-chain `subscribe()` |
+| `GET /api/fixtures/snapshot` | Fixture ID → team names, for dashboard/API labels |
+| `GET /api/odds/stream` (SSE) | Live consensus 1X2 odds, filtered to `1X2_PARTICIPANT_RESULT` |
+| `GET /api/scores/stream` (SSE) | Live score, clock, match phase (`StatusId`), and play-by-play actions |
+
+## TxLINE API feedback
+
+- The score/odds SSE schema is clean and consistent once you know the real
+  field names (`FixtureId`, `Ts`, `Stats` keyed by numeric strings `"1"`/`"2"`
+  for home/away goals, `StatusId` for match phase) — none of this is
+  obvious from the OpenAPI spec alone and had to be reverse-engineered from
+  live payloads.
+- The on-chain trading protocol (`create_intent` / `execute_match`) has no
+  REST API and no public documentation — PDA seeds and instruction accounts
+  had to be recovered empirically from devnet transactions. We ultimately
+  decided not to build on it, since the hackathon's judging criteria are
+  entirely about TxLINE data integration, not on-chain settlement.
+- By contrast, `validate_stat` and the `daily_scores_merkle_roots` PDA *are*
+  well documented — a good foundation if a future track wants trustless
+  on-chain settlement without reverse-engineering anything.

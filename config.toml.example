@@ -1,14 +1,10 @@
 [txline]
 # Guest JWT from POST /auth/guest/start
 jwt       = "YOUR_JWT_TOKEN"
-# Activated token from POST /api/token/activate (after on-chain subscribe)
+# Activated token from POST /api/token/activate (see scripts/activate.ts)
 api_token = "YOUR_API_TOKEN"
 # Use txline-dev.txodds.com for devnet, txline.txodds.com for mainnet
 base_url  = "https://txline-dev.txodds.com"
-
-[solana]
-keypair_path = "~/.config/solana/id.json"
-rpc_url      = "https://api.devnet.solana.com"
 
 [risk]
 capital_usdc         = 1000.0
@@ -28,3 +24,12 @@ divergence_mult      = 2.0
 
 [web]
 port = 3000
+
+[taker]
+# Simulated counterparty — probability [0,1] of hitting a live quote on any
+# given market event.
+trade_probability = 0.15
+min_stake_usdc    = 5.0
+max_stake_usdc    = 50.0
+# RNG seed — fixed so a replayed demo reproduces the same trade sequence.
+seed              = 42

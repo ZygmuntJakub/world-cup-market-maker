@@ -1,0 +1,123 @@
+import type { DashboardFixture, FixturePosition, LegQuote, PositionLeg } from '../types'
+
+const PHASE_DOT: Record<string, string> = {
+  Regular: 'bg-emerald-500',
+  ExtraTime: 'bg-amber-500',
+  Penalties: 'bg-red-500',
+}
+
+const LEG_NAMES: Array<[keyof FixturePosition & keyof NonNullable<DashboardFixture['quote']>, string]> = [
+  ['home', 'Home'],
+  ['draw', 'Draw'],
+  ['away', 'Away'],
+  ['over_25', 'Over 2.5'],
+  ['under_25', 'Under 2.5'],
+]
+
+function LegRow({ name, leg }: { name: string; leg: LegQuote }) {
+  return (
+    <tr>
+      <td className="py-0.5 pr-2 text-left text-neutral-400">{name}</td>
+      <td className="py-0.5 px-2 text-right">{leg.fair_prob.toFixed(3)}</td>
+      <td className="py-0.5 px-2 text-right text-emerald-400">
+        {leg.bid_prob.toFixed(3)} / {leg.bid_odds.toFixed(2)}
+      </td>
+      <td className="py-0.5 pl-2 text-right text-red-400">
+        {leg.ask_prob.toFixed(3)} / {leg.ask_odds.toFixed(2)}
+      </td>
+    </tr>
+  )
+}
+
+function PositionRow({ name, leg }: { name: string; leg: PositionLeg }) {
+  if (leg.fill_count === 0) return null
+  const long = leg.net_stake >= 0
+  return (
+    <tr>
+      <td className="py-0.5 pr-2 text-left text-neutral-400">{name}</td>
+      <td className="py-0.5 px-2 text-right text-neutral-400">{leg.fill_count}</td>
+      <td className={`py-0.5 px-2 text-right ${long ? 'text-emerald-400' : 'text-red-400'}`}>
+        {long ? 'Long' : 'Short'} {Math.abs(leg.net_stake).toFixed(2)}
+      </td>
+      <td className="py-0.5 pl-2 text-right text-neutral-400">{leg.avg_prob.toFixed(3)}</td>
+    </tr>
+  )
+}
+
+function skipReason(fixture: DashboardFixture): string {
+  if (fixture.stale) return 'match ended — no updates for a while'
+  if (!fixture.in_running) return 'not quoting — match hasn’t started yet'
+  if (fixture.phase === 'Penalties') return 'not quoting — penalty shootout'
+  return 'not quoting — no market data yet'
+}
+
+export function FixtureCard({ fixture }: { fixture: DashboardFixture }) {
+  const { quote, stale, position } = fixture
+  const hasPosition = position !== null && position.total_fills > 0
+
+  return (
+    <div className={`rounded-lg border border-neutral-800 bg-neutral-900/60 p-4 ${stale ? 'opacity-40' : ''}`}>
+      <div className="mb-2.5 flex items-baseline justify-between">
+        <span className="flex items-center gap-1.5 text-sm font-semibold text-neutral-100">
+          <span className={`inline-block h-1.5 w-1.5 rounded-full ${stale ? 'bg-neutral-600' : (PHASE_DOT[fixture.phase] ?? 'bg-neutral-500')}`} />
+          {fixture.label}
+        </span>
+        <span className="tabular-nums text-xs text-neutral-500">
+          {fixture.minute}&prime; &nbsp; {fixture.home_goals}-{fixture.away_goals} &nbsp; {fixture.phase}
+        </span>
+      </div>
+
+      {quote && !quote.skip && !stale ? (
+        <>
+          <table className="w-full tabular-nums text-xs">
+            <thead>
+              <tr className="text-neutral-500">
+                <th className="pr-2 text-left font-normal">Leg</th>
+                <th className="px-2 text-right font-normal">Fair</th>
+                <th className="px-2 text-right font-normal">Bid</th>
+                <th className="pl-2 text-right font-normal">Ask</th>
+              </tr>
+            </thead>
+            <tbody>
+              {LEG_NAMES.map(([key, name]) => <LegRow key={key} name={name} leg={quote[key]} />)}
+            </tbody>
+          </table>
+          <div className="mt-2 text-[11px] text-neutral-500">
+            spread {(quote.half_spread * 200).toFixed(1)}% &middot; max loss {fixture.max_loss_usdc.toFixed(2)} USDC
+            {fixture.position && fixture.position.total_fills > 0 && (
+              <>
+                {' '}&middot; unrealized{' '}
+                <span className={fixture.unrealized_pnl_usdc >= 0 ? 'text-emerald-400' : 'text-red-400'}>
+                  {fixture.unrealized_pnl_usdc >= 0 ? '+' : ''}{fixture.unrealized_pnl_usdc.toFixed(2)} USDC
+                </span>
+              </>
+            )}
+          </div>
+        </>
+      ) : (
+        <div className="py-2 text-xs text-neutral-500">{skipReason(fixture)}</div>
+      )}
+
+      {hasPosition && (
+        <>
+          <div className="mb-1 mt-3 text-[11px] uppercase tracking-wide text-neutral-500">
+            Your position &middot; {position!.total_fills} trades
+          </div>
+          <table className="w-full tabular-nums text-xs">
+            <thead>
+              <tr className="text-neutral-500">
+                <th className="pr-2 text-left font-normal">Leg</th>
+                <th className="px-2 text-right font-normal">Trades</th>
+                <th className="px-2 text-right font-normal">Net</th>
+                <th className="pl-2 text-right font-normal">Avg</th>
+              </tr>
+            </thead>
+            <tbody>
+              {LEG_NAMES.map(([key, name]) => <PositionRow key={key} name={name} leg={position![key]} />)}
+            </tbody>
+          </table>
+        </>
+      )}
+    </div>
+  )
+}

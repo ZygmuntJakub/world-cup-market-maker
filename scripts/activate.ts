@@ -49,7 +49,7 @@ const NETWORKS = {
 } as const;
 
 // World Cup Free Tier (service levels 1 and 12 are free for the hackathon)
-const SERVICE_LEVEL_ID = 1;  // 1 = 60s delay, 12 = real-time
+const SERVICE_LEVEL_ID = 1;  // only valid level on devnet
 const DURATION_WEEKS = 4;
 const SELECTED_LEAGUES: number[] = []; // empty = all included leagues
 

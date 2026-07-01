@@ -1,3 +1,7 @@
 target/
 config.toml
-recordings/*.ndjson
+recordings/
+scripts/node_modules/
+scripts/txline-tokens.toml
+dashboard/node_modules/
+crates/bot/static/

@@ -1,32 +1,51 @@
+mod api;
 mod config;
+mod engine;
 mod error;
+mod model;
+mod position;
+mod quoting;
 mod recorder;
+mod taker;
 mod txline;
 
 use clap::Parser;
 use config::Config;
+use eventsource_stream::Eventsource;
 use futures_util::StreamExt;
-use std::sync::Arc;
-use txline::TxLineClient;
+use std::collections::HashMap;
+use std::io::Write;
+use std::sync::{Arc, Mutex, RwLock};
 
 #[derive(Parser)]
 #[command(name = "bot", about = "World Cup in-play market maker")]
 struct Args {
-    /// Path to config file
     #[arg(short, long, default_value = "config.toml")]
     config: String,
 
-    /// Record live SSE to this NDJSON file
+    /// Run the live market-making loop: TxLINE SSE → model → quoting → positions.
+    #[arg(long)]
+    run: bool,
+
+    /// Record live SSE — saves one NDJSON file per fixture in this directory
     #[arg(long)]
     record: Option<String>,
 
-    /// Replay a previously recorded NDJSON file
+    /// Replay a single recorded NDJSON file through the market-making engine
     #[arg(long)]
     replay: Option<String>,
 
-    /// Replay speed multiplier (0.0 = no delay, 1.0 = real-time, 10.0 = 10×)
+    /// Replay speed (0.0 = no delay, 1.0 = real-time, 10.0 = 10×)
     #[arg(long, default_value = "1.0")]
     replay_speed: f64,
+
+    /// Tail a live --record directory (like `tail -f` across all its NDJSON
+    /// files) and feed new lines into the engine. Lets a live bot run
+    /// alongside a recorder process without opening its own TxLINE SSE
+    /// connections — useful when TxLINE limits concurrent streams per
+    /// source IP and a recorder already holds the odds/scores connections.
+    #[arg(long)]
+    tail: Option<String>,
 }
 
 #[tokio::main]
@@ -35,75 +54,363 @@ async fn main() -> anyhow::Result<()> {
 
     let args = Args::parse();
     let cfg = Config::from_file(&args.config)?;
-    tracing::info!("Bot starting with capital {} USDC", cfg.risk.capital_usdc);
+    tracing::info!("Bot starting — capital {} USDC", cfg.risk.capital_usdc);
 
     if let Some(replay_path) = args.replay {
-        run_replay(&replay_path, args.replay_speed).await?;
+        run_replay(&replay_path, args.replay_speed, cfg).await?;
         return Ok(());
     }
 
-    if let Some(record_path) = args.record {
-        run_record(&record_path, cfg).await?;
+    if let Some(dir) = args.record {
+        run_record(&dir, cfg).await?;
         return Ok(());
     }
 
-    tracing::info!("No mode selected. Use --record <file> to record a match, or --replay <file> to replay.");
+    if args.run {
+        run_live(cfg).await?;
+        return Ok(());
+    }
+
+    if let Some(dir) = args.tail {
+        run_tail(&dir, cfg).await?;
+        return Ok(());
+    }
+
+    tracing::info!("No mode selected. Use --run, --record <dir>, --replay <file>, or --tail <dir>.");
     Ok(())
 }
 
-async fn run_record(path: &str, cfg: Config) -> anyhow::Result<()> {
-    let rec = recorder::Recorder::open(path)?;
-    let client = Arc::new(TxLineClient::new(cfg.txline));
+// ── Fixture labels ────────────────────────────────────────────────────────────
 
-    tracing::info!("Recording odds + scores SSE to {path}. Press Ctrl-C to stop.");
+/// Fetches the fixtures snapshot and builds a FixtureId → "Team1_vs_Team2" map
+/// for display purposes. Never fails the caller — returns an empty map on error.
+async fn fetch_fixture_labels(cfg: &config::TxLineConfig) -> HashMap<i64, String> {
+    let http = reqwest::Client::new();
+    match http.get(format!("{}/api/fixtures/snapshot", cfg.base_url))
+        .header("Authorization", format!("Bearer {}", cfg.jwt))
+        .header("X-Api-Token", &cfg.api_token)
+        .send().await
+    {
+        Err(e) => { tracing::warn!("fixtures fetch failed: {e}"); HashMap::new() }
+        Ok(resp) => {
+            let text = resp.text().await.unwrap_or_default();
+            match serde_json::from_str::<Vec<serde_json::Value>>(&text) {
+                Err(e) => { tracing::warn!("fixtures parse failed: {e}"); HashMap::new() }
+                Ok(arr) => {
+                    let map: HashMap<i64, String> = arr.iter().filter_map(|f| {
+                        let id = f["FixtureId"].as_i64()?;
+                        let p1 = f["Participant1"].as_str()?.replace(' ', "_");
+                        let p2 = f["Participant2"].as_str()?.replace(' ', "_");
+                        Some((id, format!("{p1}_vs_{p2}")))
+                    }).collect();
+                    tracing::info!("Loaded {} fixture labels", map.len());
+                    map
+                }
+            }
+        }
+    }
+}
+
+/// Recovers FixtureId → label from `--record`'s own filenames
+/// (`<id>_<label>.ndjson`) — the recorder resolved these once at file
+/// creation time, so this covers matches the live snapshot has since
+/// forgotten about. Never fails — returns an empty map on any I/O error.
+fn labels_from_recordings_dir(dir: &str) -> HashMap<i64, String> {
+    let Ok(entries) = std::fs::read_dir(dir) else { return HashMap::new() };
+    entries.flatten().filter_map(|entry| {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("ndjson") { return None; }
+        let stem = path.file_stem()?.to_str()?;
+        let (id_str, label) = stem.split_once('_')?;
+        let fixture_id = id_str.parse::<i64>().ok()?;
+        Some((fixture_id, label.to_string()))
+    }).collect()
+}
+
+// ── Dashboard ─────────────────────────────────────────────────────────────────
+
+fn print_dashboard(engine: &engine::Engine, labels: &HashMap<i64, String>) {
+    let mut ids: Vec<i64> = engine.fixture_ids().copied().collect();
+    ids.sort();
+
+    println!("\n════════════════════════════════════════════════════════════");
+    for fid in ids {
+        let Some(quote) = engine.quote(fid) else { continue };
+        if quote.skip { continue; }
+
+        let label = labels.get(&fid).cloned().unwrap_or_else(|| format!("fixture_{fid}"));
+        let (minute, score_str, phase) = match engine.match_state(fid) {
+            Some(s) => (s.minute(), format!("{}-{}", s.home_goals, s.away_goals), format!("{:?}", s.phase)),
+            None => (0, "?-?".to_string(), "?".to_string()),
+        };
+        println!("{label}  [{minute}' {score_str} {phase}]");
+
+        print_leg("HOME    ", &quote.home);
+        print_leg("DRAW    ", &quote.draw);
+        print_leg("AWAY    ", &quote.away);
+        print_leg("OVER2.5 ", &quote.over_25);
+        print_leg("UNDER2.5", &quote.under_25);
+
+        println!(
+            "  spread={:.1}%  (entropy={:.2} danger={:.2} phase={:.2} divergence={:.2})",
+            quote.half_spread * 200.0,
+            quote.multipliers.entropy, quote.multipliers.danger,
+            quote.multipliers.phase, quote.multipliers.divergence,
+        );
+
+        if let Some(book) = engine.book(fid) {
+            println!(
+                "  exposure={:.1}%  max_loss={:.2} USDC  realized_pnl={:.2} USDC",
+                engine.positions().exposure_pct() * 100.0,
+                book.max_loss(),
+                engine.positions().realized_pnl,
+            );
+        }
+    }
+}
+
+fn print_leg(name: &str, leg: &quoting::LegQuote) {
+    println!(
+        "  {name}  fair={:.3}  bid={:.3}/{:.2}  ask={:.3}/{:.2}",
+        leg.fair_prob, leg.bid_prob, leg.bid_odds, leg.ask_prob, leg.ask_odds,
+    );
+}
+
+/// Gives the simulated taker a chance to trade against the current quote for
+/// `fixture_id`, applies the fill through the engine's risk gate, and prints
+/// the outcome. Called once per market event so live and replay behave the
+/// same way — no wall-clock-driven ticking involved.
+fn maybe_taker_trade(
+    engine: &mut engine::Engine,
+    taker: &mut taker::Taker,
+    fixture_id: i64,
+    timestamp_ms: u64,
+    labels: &HashMap<i64, String>,
+) {
+    let Some(fill) = taker.maybe_trade(engine, fixture_id, timestamp_ms) else { return };
+    let accepted = engine.try_apply_fill(&fill);
+    let label = labels.get(&fixture_id).cloned().unwrap_or_else(|| format!("fixture_{fixture_id}"));
+    let verb = if accepted { "FILLED  " } else { "REJECTED" };
+    println!(
+        "  [TAKER {verb}] {label}  {:?} {:?}  stake={:.2} USDC @ prob={:.3}",
+        fill.leg, fill.direction, fill.stake, fill.probability,
+    );
+}
+
+// ── API server ────────────────────────────────────────────────────────────────
+
+async fn spawn_api_server(state: api::AppState, port: u16) {
+    let app = api::router(state);
+    let addr = format!("0.0.0.0:{port}");
+    match tokio::net::TcpListener::bind(&addr).await {
+        Ok(listener) => {
+            tracing::info!("API listening on http://{addr}  (/health /fixtures /fixtures/:id /positions)");
+            if let Err(e) = axum::serve(listener, app).await {
+                tracing::error!("API server error: {e}");
+            }
+        }
+        Err(e) => tracing::error!("Failed to bind API on {addr}: {e}"),
+    }
+}
+
+// ── Live ──────────────────────────────────────────────────────────────────────
+
+enum Event {
+    Odds(txline::OddsSnapshot),
+    Score(txline::ScoreUpdate),
+}
+
+async fn run_live(cfg: Config) -> anyhow::Result<()> {
+    let labels = Arc::new(fetch_fixture_labels(&cfg.txline).await);
+    let client = txline::TxLineClient::new(cfg.txline.clone());
+
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Event>();
+
+    {
+        let client = client.clone();
+        let tx = tx.clone();
+        tokio::spawn(async move {
+            let stream = client.odds_stream();
+            futures_util::pin_mut!(stream);
+            while let Some(item) = stream.next().await {
+                match item {
+                    Ok(odds) => { let _ = tx.send(Event::Odds(odds)); }
+                    Err(e) => tracing::warn!("odds stream error: {e}"),
+                }
+            }
+        });
+    }
+    {
+        let client = client.clone();
+        let tx = tx.clone();
+        tokio::spawn(async move {
+            let stream = client.scores_stream();
+            futures_util::pin_mut!(stream);
+            while let Some(update) = stream.next().await {
+                let _ = tx.send(Event::Score(update));
+            }
+        });
+    }
+    drop(tx);
+
+    let engine = Arc::new(RwLock::new(engine::Engine::new(cfg.quoting.clone(), cfg.risk.clone())));
+    let mut taker = taker::Taker::new(cfg.taker.clone());
+    let mut ticker = tokio::time::interval(
+        std::time::Duration::from_secs(cfg.quoting.quote_refresh_secs.max(1))
+    );
+
+    {
+        let state = api::AppState { engine: engine.clone(), labels: labels.clone() };
+        let port = cfg.web.port;
+        tokio::spawn(async move { spawn_api_server(state, port).await; });
+    }
+
+    tracing::info!("Live loop started — Ctrl-C to stop.");
+    loop {
+        tokio::select! {
+            maybe_event = rx.recv() => {
+                match maybe_event {
+                    Some(Event::Odds(o)) => {
+                        let mut eng = engine.write().unwrap();
+                        eng.on_odds(&o);
+                        maybe_taker_trade(&mut eng, &mut taker, o.fixture_id, o.timestamp_ms, &labels);
+                    }
+                    Some(Event::Score(s)) => {
+                        let mut eng = engine.write().unwrap();
+                        eng.on_score(&s);
+                        maybe_taker_trade(&mut eng, &mut taker, s.fixture_id, s.timestamp_ms, &labels);
+                    }
+                    None => { tracing::warn!("event channel closed"); break; }
+                }
+            }
+            _ = ticker.tick() => {
+                let eng = engine.read().unwrap();
+                print_dashboard(&eng, &labels);
+            }
+            _ = tokio::signal::ctrl_c() => {
+                tracing::info!("Shutting down.");
+                break;
+            }
+        }
+    }
+    Ok(())
+}
+
+// ── Record ────────────────────────────────────────────────────────────────────
+
+async fn run_record(dir: &str, cfg: Config) -> anyhow::Result<()> {
+    std::fs::create_dir_all(dir)?;
+
+    let http = reqwest::Client::new();
+    let base = cfg.txline.base_url.clone();
+    let jwt = cfg.txline.jwt.clone();
+    let token = cfg.txline.api_token.clone();
+
+    let labels = fetch_fixture_labels(&cfg.txline).await;
+
+    // FixtureId → open file, created lazily on first event
+    type FileMap = Arc<Mutex<HashMap<i64, std::fs::File>>>;
+    let files: FileMap = Arc::new(Mutex::new(HashMap::new()));
+    let labels = Arc::new(labels);
+    let dir = dir.to_string();
+
+    // Closure: write one raw SSE event to the right per-fixture file
+    let write_event = {
+        let files = files.clone();
+        let labels = labels.clone();
+        let dir = dir.clone();
+        Arc::new(move |stream: &'static str, data: String| {
+            let fid: i64 = match serde_json::from_str::<serde_json::Value>(&data) {
+                Ok(v) => v["FixtureId"].as_i64().unwrap_or(0),
+                Err(_) => return,
+            };
+            if fid == 0 { return; }
+
+            let ts = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default().as_millis();
+
+            let line = format!("{{\"stream\":\"{stream}\",\"ts\":{ts},\"data\":{data}}}\n");
+
+            let mut map = files.lock().unwrap();
+            let file = map.entry(fid).or_insert_with(|| {
+                let label = labels.get(&fid)
+                    .cloned()
+                    .unwrap_or_else(|| format!("fixture_{fid}"));
+                let path = format!("{dir}/{fid}_{label}.ndjson");
+                tracing::info!("Opening {path}");
+                std::fs::OpenOptions::new()
+                    .create(true).append(true)
+                    .open(&path)
+                    .expect("failed to open recording file")
+            });
+            let _ = file.write_all(line.as_bytes());
+        })
+    };
+
+    tracing::info!("Recording to {dir}/<id>_<teams>.ndjson — Ctrl-C to stop.");
 
     let odds_task = {
-        let client = client.clone();
-        let rec = rec.clone();
+        let http = http.clone();
+        let base = base.clone();
+        let jwt = jwt.clone();
+        let token = token.clone();
+        let write = write_event.clone();
         tokio::spawn(async move {
-            let mut stream = std::pin::pin!(client.odds_stream());
-            while let Some(result) = stream.next().await {
-                match result {
-                    Ok(snap) => {
-                        let raw = serde_json::json!({
-                            "fixtureId": snap.fixture_id,
-                            "ts": snap.timestamp,
-                            "inRunning": snap.in_running,
-                            "home_odds": snap.home_odds,
-                            "draw_odds": snap.draw_odds,
-                            "away_odds": snap.away_odds,
-                        });
-                        rec.record("odds", &raw);
-                        tracing::debug!("odds: {} H:{:.2} D:{:.2} A:{:.2}",
-                            snap.fixture_id, snap.home_odds, snap.draw_odds, snap.away_odds);
+            loop {
+                match http.get(format!("{base}/api/odds/stream"))
+                    .header("Authorization", format!("Bearer {jwt}"))
+                    .header("X-Api-Token", &token)
+                    .header("Accept", "text/event-stream")
+                    .header("Cache-Control", "no-cache")
+                    .send().await
+                {
+                    Err(e) => {
+                        tracing::error!("odds connect: {e}");
+                        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
                     }
-                    Err(e) => tracing::error!("odds error: {e}"),
+                    Ok(resp) => {
+                        let mut sse = resp.bytes_stream().eventsource();
+                        while let Some(ev) = sse.next().await {
+                            match ev {
+                                Ok(e) if !e.data.is_empty() && e.data != ":" => write("odds", e.data),
+                                Err(e) => { tracing::warn!("odds SSE: {e}"); break; }
+                                _ => {}
+                            }
+                        }
+                        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                    }
                 }
             }
         })
     };
 
     let scores_task = {
-        let client = client.clone();
-        let rec = rec.clone();
+        let write = write_event.clone();
         tokio::spawn(async move {
-            let mut stream = std::pin::pin!(client.scores_stream());
-            while let Some(result) = stream.next().await {
-                match result {
-                    Ok(update) => {
-                        let raw = serde_json::json!({
-                            "fixtureId": update.fixture_id,
-                            "timestamp": update.timestamp,
-                            "action": format!("{:?}", update.action),
-                            "home_goals": update.home_goals,
-                            "away_goals": update.away_goals,
-                            "minute": update.minute,
-                        });
-                        rec.record("scores", &raw);
-                        tracing::info!("score: {} {}:{} min={}",
-                            update.fixture_id, update.home_goals, update.away_goals, update.minute);
+            loop {
+                match http.get(format!("{base}/api/scores/stream"))
+                    .header("Authorization", format!("Bearer {jwt}"))
+                    .header("X-Api-Token", &token)
+                    .header("Accept", "text/event-stream")
+                    .header("Cache-Control", "no-cache")
+                    .send().await
+                {
+                    Err(e) => {
+                        tracing::error!("scores connect: {e}");
+                        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
                     }
-                    Err(e) => tracing::error!("scores error: {e}"),
+                    Ok(resp) => {
+                        let mut sse = resp.bytes_stream().eventsource();
+                        while let Some(ev) = sse.next().await {
+                            match ev {
+                                Ok(e) if !e.data.is_empty() && e.data != ":" => write("scores", e.data),
+                                Err(e) => { tracing::warn!("scores SSE: {e}"); break; }
+                                _ => {}
+                            }
+                        }
+                        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                    }
                 }
             }
         })
@@ -111,20 +418,362 @@ async fn run_record(path: &str, cfg: Config) -> anyhow::Result<()> {
 
     tokio::select! {
         _ = tokio::signal::ctrl_c() => tracing::info!("Recording stopped."),
-        _ = odds_task => tracing::warn!("Odds task ended unexpectedly"),
-        _ = scores_task => tracing::warn!("Scores task ended unexpectedly"),
+        _ = odds_task => tracing::warn!("Odds task ended"),
+        _ = scores_task => tracing::warn!("Scores task ended"),
     }
 
     Ok(())
 }
 
-async fn run_replay(path: &str, speed: f64) -> anyhow::Result<()> {
+// ── Shared NDJSON event dispatch (replay + tail) ────────────────────────────────
+
+/// Parses one recorded NDJSON event (`{"stream":..,"data":..}`) and feeds it
+/// into the engine + taker. Shared by `--replay` and `--tail`.
+fn process_ndjson_event(
+    stream: &str,
+    data: serde_json::Value,
+    engine: &mut engine::Engine,
+    taker: &mut taker::Taker,
+    labels: &HashMap<i64, String>,
+) {
+    match stream {
+        "odds" => {
+            if let Ok(raw) = serde_json::from_value::<txline::RawOddsEvent>(data) {
+                if raw.is_full_match_1x2() {
+                    if let Ok(snap) = txline::OddsSnapshot::from_raw(&raw) {
+                        engine.on_odds(&snap);
+                        maybe_taker_trade(engine, taker, snap.fixture_id, snap.timestamp_ms, labels);
+                    }
+                }
+            }
+        }
+        "scores" => {
+            if let Ok(raw) = serde_json::from_value::<txline::RawScoreEvent>(data) {
+                let update = txline::ScoreUpdate::from_raw(&raw);
+                engine.on_score(&update);
+                maybe_taker_trade(engine, taker, update.fixture_id, update.timestamp_ms, labels);
+            }
+        }
+        _ => {}
+    }
+}
+
+// ── Replay ────────────────────────────────────────────────────────────────────
+
+/// Replays a recorded NDJSON file through the same engine used by `--run`,
+/// so a demo can show live-looking quotes from a match that already ended.
+async fn run_replay(path: &str, speed: f64, cfg: Config) -> anyhow::Result<()> {
     tracing::info!("Replaying {path} at {speed}× speed...");
-    let mut event_count = 0u64;
+
+    let engine = Arc::new(RwLock::new(engine::Engine::new(cfg.quoting.clone(), cfg.risk.clone())));
+    let mut taker = taker::Taker::new(cfg.taker.clone());
+    let labels: Arc<HashMap<i64, String>> = Arc::new(HashMap::new());
+
+    {
+        let state = api::AppState { engine: engine.clone(), labels: labels.clone() };
+        let port = cfg.web.port;
+        tokio::spawn(async move { spawn_api_server(state, port).await; });
+    }
+
+    let mut n = 0u64;
+    let mut since_print = 0u64;
+
     recorder::replay(path, speed, |stream, data| {
-        event_count += 1;
-        tracing::info!("[{event_count}] stream={stream} data={data}");
+        n += 1;
+        {
+            let mut eng = engine.write().unwrap();
+            process_ndjson_event(&stream, data, &mut eng, &mut taker, &labels);
+        }
+        since_print += 1;
+        if since_print >= 20 {
+            let eng = engine.read().unwrap();
+            print_dashboard(&eng, &labels);
+            since_print = 0;
+        }
     }).await?;
-    tracing::info!("Replay complete: {event_count} events");
+
+    {
+        let eng = engine.read().unwrap();
+        print_dashboard(&eng, &labels);
+    }
+    tracing::info!("Done — {n} events replayed. API still serving on port {} — Ctrl-C to exit.", cfg.web.port);
+    tokio::signal::ctrl_c().await?;
     Ok(())
+}
+
+// ── Tail ──────────────────────────────────────────────────────────────────────
+
+const TAIL_POLL_MS: u64 = 1000;
+/// How many poll ticks between persisting offsets to disk. Every tick would
+/// mean a disk write per second forever; every-10th-tick bounds the replay
+/// cost of a crash to ~10s of backlog while keeping I/O negligible.
+const SAVE_OFFSETS_EVERY_N_TICKS: u64 = 10;
+const TAIL_STATE_FILENAME: &str = ".tail-state.json";
+
+/// Loads previously-saved byte offsets so a restart doesn't replay the
+/// entire recording history from scratch — without this, catch-up time
+/// grows every day of the tournament as the backlog accumulates, and we
+/// redeploy often enough during active development that this dominates.
+/// Positions are *not* persisted — cheap to rebuild from live fills within
+/// seconds, and this is a demo taker simulator, not a ledger that needs
+/// continuity across restarts. Match state (score/clock/phase) *is*
+/// persisted separately — see `save_match_states` for why.
+fn load_tail_offsets(dir: &str) -> HashMap<std::path::PathBuf, u64> {
+    let path = std::path::Path::new(dir).join(TAIL_STATE_FILENAME);
+    let Ok(text) = std::fs::read_to_string(&path) else { return HashMap::new() };
+    let Ok(raw) = serde_json::from_str::<HashMap<String, u64>>(&text) else { return HashMap::new() };
+    let loaded = raw.len();
+    tracing::info!("Loaded {loaded} saved tail offsets from {}", path.display());
+    raw.into_iter().map(|(k, v)| (std::path::PathBuf::from(k), v)).collect()
+}
+
+/// Writes offsets atomically (temp file + rename) so a crash mid-write never
+/// leaves a corrupt state file — worst case we just fall back to offset 0
+/// for whatever wasn't captured yet.
+fn save_tail_offsets(dir: &str, offsets: &HashMap<std::path::PathBuf, u64>) {
+    let path = std::path::Path::new(dir).join(TAIL_STATE_FILENAME);
+    let tmp_path = path.with_extension("json.tmp");
+    let raw: HashMap<String, u64> = offsets.iter()
+        .map(|(k, v)| (k.to_string_lossy().to_string(), *v))
+        .collect();
+    let Ok(json) = serde_json::to_string(&raw) else { return };
+    if std::fs::write(&tmp_path, json).is_ok() {
+        let _ = std::fs::rename(&tmp_path, &path);
+    }
+}
+
+const MATCH_STATE_FILENAME: &str = ".match-state.json";
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct MatchStateEntry {
+    fixture_id: i64,
+    match_state: model::MatchState,
+    in_running: bool,
+}
+
+/// Loads the last known score/clock/phase per fixture. Persisting offsets
+/// alone isn't enough: score events can be sparse (nothing happens during a
+/// half-time break, say) while odds keep flowing, so after a fast restart a
+/// fixture would otherwise sit at the engine's *default* match state (0-0,
+/// kickoff) — wrong on the dashboard, and silently wrong for pricing too —
+/// until the next score event happens to arrive, which might be minutes
+/// away. Confirmed against a real match stuck at half-time.
+fn load_match_states(dir: &str) -> Vec<(i64, model::MatchState, bool)> {
+    let path = std::path::Path::new(dir).join(MATCH_STATE_FILENAME);
+    let Ok(text) = std::fs::read_to_string(&path) else { return Vec::new() };
+    let Ok(entries) = serde_json::from_str::<Vec<MatchStateEntry>>(&text) else { return Vec::new() };
+    tracing::info!("Loaded {} saved match states from {}", entries.len(), path.display());
+    entries.into_iter().map(|e| (e.fixture_id, e.match_state, e.in_running)).collect()
+}
+
+fn save_match_states(dir: &str, states: &[(i64, model::MatchState, bool)]) {
+    let path = std::path::Path::new(dir).join(MATCH_STATE_FILENAME);
+    let tmp_path = path.with_extension("json.tmp");
+    let entries: Vec<MatchStateEntry> = states.iter()
+        .map(|(fixture_id, match_state, in_running)| MatchStateEntry {
+            fixture_id: *fixture_id, match_state: match_state.clone(), in_running: *in_running,
+        })
+        .collect();
+    let Ok(json) = serde_json::to_string(&entries) else { return };
+    if std::fs::write(&tmp_path, json).is_ok() {
+        let _ = std::fs::rename(&tmp_path, &path);
+    }
+}
+
+/// Watches a `--record` directory like `tail -f` across all its NDJSON files
+/// and feeds new lines into the engine. Lets a live bot run alongside a
+/// recorder process without opening its own TxLINE SSE connections — it
+/// rides on whatever the recorder is already writing to disk. Useful when
+/// TxLINE limits concurrent streams per source IP and a recorder already
+/// holds the odds/scores connections for that IP.
+async fn run_tail(dir: &str, cfg: Config) -> anyhow::Result<()> {
+    tracing::info!("Tailing {dir} — Ctrl-C to stop.");
+
+    // The live fixtures snapshot only covers matches currently near kickoff —
+    // by the time we tail a multi-day recording, older/finished fixtures
+    // have already dropped out of it. The recorder encoded whatever name it
+    // resolved at *file creation time* right into the filename, so fall back
+    // to that for anything the live snapshot no longer knows about.
+    let mut labels = labels_from_recordings_dir(dir);
+    labels.extend(fetch_fixture_labels(&cfg.txline).await);
+    let labels = Arc::new(labels);
+    let engine = Arc::new(RwLock::new(engine::Engine::new(cfg.quoting.clone(), cfg.risk.clone())));
+    let mut taker = taker::Taker::new(cfg.taker.clone());
+
+    {
+        let state = api::AppState { engine: engine.clone(), labels: labels.clone() };
+        let port = cfg.web.port;
+        tokio::spawn(async move { spawn_api_server(state, port).await; });
+    }
+
+    {
+        let mut eng = engine.write().unwrap();
+        for (fid, match_state, in_running) in load_match_states(dir) {
+            eng.seed_match_state(fid, match_state, in_running);
+        }
+    }
+
+    let mut offsets = load_tail_offsets(dir);
+    let mut poll_ticker = tokio::time::interval(std::time::Duration::from_millis(TAIL_POLL_MS));
+    let mut dashboard_ticker = tokio::time::interval(
+        std::time::Duration::from_secs(cfg.quoting.quote_refresh_secs.max(1))
+    );
+    let mut ticks_since_save = 0u64;
+    // systemd sends SIGTERM on `systemctl restart`/`stop`, not SIGINT —
+    // `ctrl_c()` alone never fires for that, so the periodic save above is
+    // what actually protects a normal deploy; this handler tightens the
+    // window to near-zero for a clean `systemctl` shutdown specifically.
+    let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+
+    loop {
+        tokio::select! {
+            _ = poll_ticker.tick() => {
+                if let Err(e) = tail_new_lines(dir, &mut offsets, &engine, &mut taker, &labels) {
+                    tracing::warn!("tail scan error: {e}");
+                }
+                ticks_since_save += 1;
+                if ticks_since_save >= SAVE_OFFSETS_EVERY_N_TICKS {
+                    save_tail_offsets(dir, &offsets);
+                    save_match_states(dir, &engine.read().unwrap().snapshot_match_states());
+                    ticks_since_save = 0;
+                }
+            }
+            _ = dashboard_ticker.tick() => {
+                let eng = engine.read().unwrap();
+                print_dashboard(&eng, &labels);
+            }
+            _ = tokio::signal::ctrl_c() => {
+                tracing::info!("Shutting down.");
+                save_tail_offsets(dir, &offsets);
+                save_match_states(dir, &engine.read().unwrap().snapshot_match_states());
+                break;
+            }
+            _ = sigterm.recv() => {
+                tracing::info!("Received SIGTERM, shutting down.");
+                save_tail_offsets(dir, &offsets);
+                save_match_states(dir, &engine.read().unwrap().snapshot_match_states());
+                break;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Scans `dir` for `*.ndjson` files and processes any bytes appended since
+/// the last poll. Only consumes up to the last complete `\n` — a concurrent
+/// writer may have a partial line still in flight — so a torn read just
+/// waits for the next poll instead of erroring.
+fn tail_new_lines(
+    dir: &str,
+    offsets: &mut HashMap<std::path::PathBuf, u64>,
+    engine: &Arc<RwLock<engine::Engine>>,
+    taker: &mut taker::Taker,
+    labels: &HashMap<i64, String>,
+) -> std::io::Result<()> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("ndjson") { continue; }
+
+        let len = entry.metadata()?.len();
+        let offset = offsets.get(&path).copied().unwrap_or(0);
+        if len <= offset { continue; }
+
+        let mut file = std::fs::File::open(&path)?;
+        file.seek(SeekFrom::Start(offset))?;
+        let mut buf = Vec::new();
+        file.read_to_end(&mut buf)?;
+
+        let Some(last_nl) = buf.iter().rposition(|&b| b == b'\n') else { continue };
+        let Ok(text) = std::str::from_utf8(&buf[..=last_nl]) else { continue };
+
+        for line in text.lines() {
+            if line.trim().is_empty() { continue; }
+            let Ok(obj) = serde_json::from_str::<serde_json::Value>(line) else { continue };
+            let stream = obj["stream"].as_str().unwrap_or("").to_string();
+            let data = obj["data"].clone();
+            let mut eng = engine.write().unwrap();
+            process_ndjson_event(&stream, data, &mut eng, taker, labels);
+        }
+
+        offsets.insert(path, offset + last_nl as u64 + 1);
+    }
+    Ok(())
+}
+
+// ── Tests ─────────────────────────────────────────────────────────────────────
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_labels_from_recordings_dir_parses_filenames() {
+        let dir = "/tmp/test_labels_from_recordings_dir";
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(format!("{dir}/18172280_Netherlands_vs_Morocco.ndjson"), "").unwrap();
+        std::fs::write(format!("{dir}/18185036_fixture_18185036.ndjson"), "").unwrap();
+        std::fs::write(format!("{dir}/live_2026-06-29.ndjson"), "").unwrap();
+        std::fs::write(format!("{dir}/not_ndjson.txt"), "").unwrap();
+
+        let labels = labels_from_recordings_dir(dir);
+
+        assert_eq!(labels.get(&18172280), Some(&"Netherlands_vs_Morocco".to_string()));
+        assert_eq!(labels.get(&18185036), Some(&"fixture_18185036".to_string()));
+        assert_eq!(labels.len(), 2, "non-numeric-id filenames must be skipped, not panic");
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn test_labels_from_recordings_dir_missing_dir_returns_empty() {
+        let labels = labels_from_recordings_dir("/tmp/does_not_exist_xyz_123");
+        assert!(labels.is_empty());
+    }
+
+    #[test]
+    fn test_tail_offsets_round_trip() {
+        let dir = "/tmp/test_tail_offsets_round_trip";
+        std::fs::create_dir_all(dir).unwrap();
+
+        let mut offsets = HashMap::new();
+        offsets.insert(std::path::PathBuf::from(format!("{dir}/a.ndjson")), 12345u64);
+        offsets.insert(std::path::PathBuf::from(format!("{dir}/b.ndjson")), 0u64);
+
+        save_tail_offsets(dir, &offsets);
+        let loaded = load_tail_offsets(dir);
+
+        assert_eq!(loaded, offsets, "offsets must survive a save/load round trip");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn test_match_states_round_trip() {
+        let dir = "/tmp/test_match_states_round_trip";
+        std::fs::create_dir_all(dir).unwrap();
+
+        let halftime = model::MatchState {
+            home_goals: 0, away_goals: 1, clock_seconds: 2700, phase: model::MatchPhase::Regular,
+        };
+        let states = vec![(18179764i64, halftime.clone(), true)];
+
+        save_match_states(dir, &states);
+        let loaded = load_match_states(dir);
+
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].0, 18179764);
+        assert_eq!(loaded[0].1.away_goals, 1);
+        assert_eq!(loaded[0].1.clock_seconds, 2700);
+        assert!(loaded[0].2);
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn test_load_tail_offsets_missing_file_returns_empty() {
+        let offsets = load_tail_offsets("/tmp/does_not_exist_xyz_456");
+        assert!(offsets.is_empty());
+    }
 }
