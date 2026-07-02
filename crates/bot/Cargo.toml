@@ -20,6 +20,10 @@ futures-util = "0.3"
 anyhow = "1"
 async-stream = "0.3"
 rand = "0.8"
+sha2 = "0.10"
+curve25519-dalek = "4"
+bs58 = "0.5"
+base64 = "0.22"
 
 [dev-dependencies]
 tower = { version = "0.4", features = ["util"] }

@@ -77,6 +77,10 @@ pub struct RawScoreEvent {
     pub score: serde_json::Value,
     #[serde(rename = "Participant1IsHome")]
     pub participant1_is_home: Option<bool>,
+    /// Event sequence number — the key `/api/scores/stat-validation` uses
+    /// to identify which update to prove on-chain.
+    #[serde(rename = "Seq", default)]
+    pub seq: u64,
 }
 
 // ── Domain types ──────────────────────────────────────────────────────────────
@@ -141,6 +145,8 @@ pub struct ScoreUpdate {
     /// (home, away) penalty-shootout goals, when the event carries them —
     /// the settlement tiebreak for a tie still level after extra time.
     pub shootout_goals: Option<(u8, u8)>,
+    /// TxLINE event sequence number, for on-chain stat validation.
+    pub seq: u64,
 }
 
 impl ScoreUpdate {
@@ -194,8 +200,33 @@ impl ScoreUpdate {
             match_state: MatchState { home_goals, away_goals, clock_seconds, phase },
             timestamp_ms: raw.ts,
             shootout_goals,
+            seq: raw.seq,
         }
     }
+}
+
+/// Fetches a Merkle proof for one stat of one score update — the input to
+/// on-chain `validate_stat` (see `solana.rs`).
+pub async fn fetch_stat_validation(
+    http: &reqwest::Client,
+    cfg: &crate::config::TxLineConfig,
+    fixture_id: i64,
+    seq: u64,
+    stat_key: u32,
+) -> Result<crate::solana::StatValidation, BotError> {
+    let url = format!(
+        "{}/api/scores/stat-validation?fixtureId={fixture_id}&seq={seq}&statKey={stat_key}",
+        cfg.base_url
+    );
+    let resp = http.get(&url)
+        .header("Authorization", format!("Bearer {}", cfg.jwt))
+        .header("X-Api-Token", &cfg.api_token)
+        .send().await.map_err(|e| BotError::Trading(format!("stat-validation: {e}")))?;
+    let status = resp.status();
+    if !status.is_success() {
+        return Err(BotError::Trading(format!("stat-validation HTTP {status}")));
+    }
+    resp.json().await.map_err(|e| BotError::Trading(format!("stat-validation parse: {e}")))
 }
 
 // ── Client ────────────────────────────────────────────────────────────────────

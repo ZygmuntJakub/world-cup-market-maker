@@ -271,6 +271,9 @@ struct DashboardFixtureDto {
     stale: bool,
     /// TxLINE sent `game_finalised` — result official, book settled.
     finished: bool,
+    /// On-chain audit of the settled score against the Merkle root TxODDS
+    /// anchors on Solana. `None` until the fixture finishes.
+    verification: Option<VerificationDto>,
     quote: Option<QuoteDto>,
     max_loss_usdc: f64,
     /// Mark-to-market P&L at the current fair value.
@@ -278,6 +281,26 @@ struct DashboardFixtureDto {
     /// Actual trade activity for this fixture — the quote table alone shows
     /// what we're *willing* to trade at, not what's actually been filled.
     position: Option<FixturePositionDto>,
+}
+
+#[derive(Serialize)]
+struct VerificationDto {
+    /// "pending" | "verified" | "failed"
+    status: &'static str,
+    /// Solana slot the proof was checked at (verified only).
+    slot: Option<u64>,
+    reason: Option<String>,
+}
+
+impl From<&crate::engine::VerificationStatus> for VerificationDto {
+    fn from(v: &crate::engine::VerificationStatus) -> Self {
+        use crate::engine::VerificationStatus::*;
+        match v {
+            Pending => Self { status: "pending", slot: None, reason: None },
+            Verified { slot } => Self { status: "verified", slot: Some(*slot), reason: None },
+            Failed { reason } => Self { status: "failed", slot: None, reason: Some(reason.clone()) },
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -349,6 +372,7 @@ async fn dashboard_data(State(state): State<AppState>) -> Json<DashboardDto> {
             in_running: engine.is_in_running(fid),
             stale: engine.seconds_since_last_update(fid).unwrap_or(0) > STALE_THRESHOLD_SECS,
             finished: engine.is_finished(fid),
+            verification: engine.verification(fid).map(VerificationDto::from),
             quote: engine.quote(fid).map(QuoteDto::from),
             max_loss_usdc: book.map(|b| b.max_loss()).unwrap_or(0.0),
             unrealized_pnl_usdc,

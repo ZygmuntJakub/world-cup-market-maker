@@ -44,6 +44,34 @@ function PositionRow({ name, leg }: { name: string; leg: PositionLeg }) {
   )
 }
 
+function VerificationBadge({ fixture }: { fixture: DashboardFixture }) {
+  const v = fixture.verification
+  if (!v) return null
+  if (v.status === 'verified') {
+    return (
+      <div className="mt-2 flex items-center gap-1.5 text-[11px] text-emerald-400">
+        <span aria-hidden>✓</span>
+        score verified on Solana
+        <span className="text-neutral-500">&middot; slot {v.slot?.toLocaleString()}</span>
+      </div>
+    )
+  }
+  if (v.status === 'failed') {
+    return (
+      <div className="mt-2 flex items-center gap-1.5 text-[11px] text-amber-400" title={v.reason ?? undefined}>
+        <span aria-hidden>⚠</span>
+        on-chain verification failed
+      </div>
+    )
+  }
+  return (
+    <div className="mt-2 flex items-center gap-1.5 text-[11px] text-neutral-500">
+      <span className="inline-block h-1.5 w-1.5 animate-pulse rounded-full bg-neutral-500" aria-hidden />
+      verifying score on Solana…
+    </div>
+  )
+}
+
 function skipReason(fixture: DashboardFixture): string {
   if (fixture.finished) return 'full time — result settled'
   if (fixture.stale) return 'match ended — no updates for a while'
@@ -98,6 +126,8 @@ export function FixtureCard({ fixture }: { fixture: DashboardFixture }) {
       ) : (
         <div className="py-2 text-xs text-neutral-500">{skipReason(fixture)}</div>
       )}
+
+      <VerificationBadge fixture={fixture} />
 
       {hasPosition && (
         <>

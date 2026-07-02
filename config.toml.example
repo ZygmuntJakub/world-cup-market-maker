@@ -33,3 +33,17 @@ min_stake_usdc    = 5.0
 max_stake_usdc    = 50.0
 # RNG seed — fixed so a replayed demo reproduces the same trade sequence.
 seed              = 42
+
+# On-chain settlement verification (optional — these are the defaults).
+# After each game_finalised settlement the bot proves the final score
+# against the Merkle root TxODDS anchors on Solana, via a READ-ONLY
+# validate_stat simulation: no wallet, no fees, no transactions.
+[solana]
+enabled    = true
+# Tried in order; public devnet RPCs individually flake.
+rpc_urls   = ["https://api.devnet.solana.com", "https://solana-devnet.api.onfinality.io/public"]
+# Txoracle program (devnet deployment).
+program_id = "6pW64gN1s2uqjHkn1unFeEjAwJkPGHoppGvS715wyP2J"
+# Any funded system account — simulation needs an existing fee payer but no
+# signature. Default: TxODDS' own oracle publisher.
+fee_payer  = "7jKowNzrDTttsVEVGJzDpvX19H2hpWsxYcZix5feKxSg"

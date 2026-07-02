@@ -46,6 +46,13 @@ export interface DashboardFixture {
   stale: boolean
   /// TxLINE sent game_finalised — result official, book settled.
   finished: boolean
+  /// On-chain audit of the settled score against the Merkle root TxODDS
+  /// anchors on Solana. Null until the fixture finishes.
+  verification: {
+    status: 'pending' | 'verified' | 'failed'
+    slot: number | null
+    reason: string | null
+  } | null
   quote: Quote | null
   max_loss_usdc: number
   /// Mark-to-market P&L at the current fair value.

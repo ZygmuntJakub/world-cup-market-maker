@@ -6,6 +6,7 @@ mod model;
 mod position;
 mod quoting;
 mod recorder;
+mod solana;
 mod taker;
 mod txline;
 
@@ -176,6 +177,114 @@ fn spawn_label_refresh(
     });
 }
 
+// ── On-chain settlement verification ─────────────────────────────────────────
+
+/// How a single verification attempt failed.
+enum VerifyFail {
+    /// The on-chain data disagrees with the score we settled at — loud alarm.
+    Mismatch(String),
+    /// RPC/API hiccup — retry later.
+    Transient(String),
+}
+
+/// Proves both final-score stats (home/away goals) of a settlement against
+/// the Merkle root TxODDS anchored on Solana. Read-only simulation; no
+/// wallet, no fees. Returns the slot the checks were evaluated at.
+async fn verify_settlement_once(
+    http: &reqwest::Client,
+    txline_cfg: &config::TxLineConfig,
+    solana_cfg: &config::SolanaConfig,
+    s: &engine::SettlementToVerify,
+) -> Result<u64, VerifyFail> {
+    let mut slot = 0;
+    for (stat_key, expected) in [(1u32, s.home_goals as i32), (2u32, s.away_goals as i32)] {
+        let v = txline::fetch_stat_validation(http, txline_cfg, s.fixture_id, s.seq, stat_key)
+            .await
+            .map_err(|e| VerifyFail::Transient(e.to_string()))?;
+        let check = solana::simulate_validate_stat(http, solana_cfg, &v, expected)
+            .await
+            .map_err(|e| VerifyFail::Transient(e.to_string()))?;
+        if !check.valid {
+            return Err(VerifyFail::Mismatch(format!(
+                "on-chain stat {stat_key} disagrees with settled value {expected}"
+            )));
+        }
+        slot = check.slot;
+    }
+    Ok(slot)
+}
+
+const VERIFY_POLL_SECS: u64 = 20;
+const VERIFY_MAX_ATTEMPTS: u32 = 5;
+
+/// Background auditor: drains settlements the engine queues on
+/// `game_finalised` and verifies each against Solana. Never gates trading —
+/// settlement is already done; this attaches (or loudly denies) the
+/// cryptographic audit badge.
+fn spawn_settlement_verifier(
+    engine: Arc<RwLock<engine::Engine>>,
+    txline_cfg: config::TxLineConfig,
+    solana_cfg: config::SolanaConfig,
+) {
+    if !solana_cfg.enabled {
+        tracing::info!("On-chain settlement verification disabled in config.");
+        return;
+    }
+    tokio::spawn(async move {
+        let http = reqwest::Client::new();
+        let mut ticker = tokio::time::interval(std::time::Duration::from_secs(VERIFY_POLL_SECS));
+        loop {
+            ticker.tick().await;
+            let pending = engine.write().unwrap().take_pending_verifications();
+            for mut p in pending {
+                match verify_settlement_once(&http, &txline_cfg, &solana_cfg, &p).await {
+                    Ok(slot) => {
+                        tracing::info!(
+                            "Fixture {} settlement VERIFIED on-chain ({}-{}, slot {slot})",
+                            p.fixture_id, p.home_goals, p.away_goals
+                        );
+                        engine.write().unwrap().set_verification(
+                            p.fixture_id,
+                            engine::VerificationStatus::Verified { slot },
+                        );
+                    }
+                    Err(VerifyFail::Mismatch(reason)) => {
+                        tracing::error!(
+                            "Fixture {} settlement FAILED on-chain verification: {reason}",
+                            p.fixture_id
+                        );
+                        engine.write().unwrap().set_verification(
+                            p.fixture_id,
+                            engine::VerificationStatus::Failed { reason },
+                        );
+                    }
+                    Err(VerifyFail::Transient(e)) => {
+                        p.attempts += 1;
+                        if p.attempts >= VERIFY_MAX_ATTEMPTS {
+                            tracing::warn!(
+                                "Fixture {} verification gave up after {} attempts: {e}",
+                                p.fixture_id, p.attempts
+                            );
+                            engine.write().unwrap().set_verification(
+                                p.fixture_id,
+                                engine::VerificationStatus::Failed {
+                                    reason: format!("unreachable after {} attempts: {e}", p.attempts),
+                                },
+                            );
+                        } else {
+                            tracing::debug!(
+                                "Fixture {} verification attempt {} failed transiently: {e}",
+                                p.fixture_id, p.attempts
+                            );
+                            engine.write().unwrap().requeue_verification(p);
+                        }
+                    }
+                }
+            }
+        }
+    });
+}
+
 // ── Dashboard ─────────────────────────────────────────────────────────────────
 
 fn print_dashboard(engine: &engine::Engine, labels: &HashMap<i64, String>) {
@@ -315,6 +424,7 @@ async fn run_live(cfg: Config) -> anyhow::Result<()> {
         let port = cfg.web.port;
         tokio::spawn(async move { spawn_api_server(state, port).await; });
     }
+    spawn_settlement_verifier(engine.clone(), cfg.txline.clone(), cfg.solana.clone());
 
     tracing::info!("Live loop started — Ctrl-C to stop.");
     loop {
@@ -578,6 +688,7 @@ async fn run_replay(path: &str, speed: f64, skip_prematch: bool, cfg: Config) ->
         let port = cfg.web.port;
         tokio::spawn(async move { spawn_api_server(state, port).await; });
     }
+    spawn_settlement_verifier(engine.clone(), cfg.txline.clone(), cfg.solana.clone());
 
     let mut n = 0u64;
     let mut since_print = 0u64;
@@ -710,6 +821,7 @@ async fn run_tail(dir: &str, cfg: Config) -> anyhow::Result<()> {
         let port = cfg.web.port;
         tokio::spawn(async move { spawn_api_server(state, port).await; });
     }
+    spawn_settlement_verifier(engine.clone(), cfg.txline.clone(), cfg.solana.clone());
 
     {
         let mut eng = engine.write().unwrap();

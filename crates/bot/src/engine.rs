@@ -34,8 +34,30 @@ struct FixtureState {
     /// True once TxLINE sent `game_finalised` — the result is official and
     /// the book is settled.
     finished: bool,
+    /// On-chain audit of the settled score (see `solana.rs`).
+    verification: Option<VerificationStatus>,
     fair: Option<FairValue>,
     quote: Option<MarketQuote>,
+}
+
+/// Outcome of auditing a settlement against the Merkle root TxODDS anchors
+/// on Solana.
+#[derive(Debug, Clone, PartialEq)]
+pub enum VerificationStatus {
+    Pending,
+    /// Both final-score stats proved against the on-chain root, at this slot.
+    Verified { slot: u64 },
+    Failed { reason: String },
+}
+
+/// A settlement queued for on-chain verification by the background verifier.
+#[derive(Debug, Clone)]
+pub struct SettlementToVerify {
+    pub fixture_id: i64,
+    pub seq: u64,
+    pub home_goals: u8,
+    pub away_goals: u8,
+    pub attempts: u32,
 }
 
 impl Default for FixtureState {
@@ -49,6 +71,7 @@ impl Default for FixtureState {
             last_event_ms: 0,
             last_seen_wallclock: Instant::now(),
             finished: false,
+            verification: None,
             fair: None,
             quote: None,
         }
@@ -60,6 +83,8 @@ pub struct Engine {
     positions: PositionManager,
     quoting_cfg: QuotingConfig,
     risk_cfg: RiskConfig,
+    /// Settlements awaiting on-chain verification, drained by the verifier.
+    pending_verifications: Vec<SettlementToVerify>,
 }
 
 impl Engine {
@@ -69,6 +94,7 @@ impl Engine {
             positions: PositionManager::new(risk_cfg.capital_usdc),
             quoting_cfg,
             risk_cfg,
+            pending_verifications: Vec::new(),
         }
     }
 
@@ -105,6 +131,16 @@ impl Engine {
         if matches!(update.action, ScoreAction::GameFinalised) {
             fx.in_running = false; // the result is official — stop quoting
             fx.finished = true;
+            if fx.verification.is_none() {
+                fx.verification = Some(VerificationStatus::Pending);
+                self.pending_verifications.push(SettlementToVerify {
+                    fixture_id: fid,
+                    seq: update.seq,
+                    home_goals: update.home_goals,
+                    away_goals: update.away_goals,
+                    attempts: 0,
+                });
+            }
             let outcome = final_outcome(&fx.match_state, update.shootout_goals);
             let pnl = self.positions.settle_fixture(fid, outcome);
             tracing::info!(
@@ -170,6 +206,28 @@ impl Engine {
     /// book settled.
     pub fn is_finished(&self, fixture_id: i64) -> bool {
         self.fixtures.get(&fixture_id).map(|fx| fx.finished).unwrap_or(false)
+    }
+
+    /// On-chain verification state of this fixture's settlement, if any.
+    pub fn verification(&self, fixture_id: i64) -> Option<&VerificationStatus> {
+        self.fixtures.get(&fixture_id).and_then(|fx| fx.verification.as_ref())
+    }
+
+    /// Drains the settlements queued for on-chain verification.
+    pub fn take_pending_verifications(&mut self) -> Vec<SettlementToVerify> {
+        std::mem::take(&mut self.pending_verifications)
+    }
+
+    /// Re-queues a verification that failed transiently (RPC hiccup).
+    pub fn requeue_verification(&mut self, v: SettlementToVerify) {
+        self.pending_verifications.push(v);
+    }
+
+    /// Records the on-chain verification outcome for a settled fixture.
+    pub fn set_verification(&mut self, fixture_id: i64, status: VerificationStatus) {
+        if let Some(fx) = self.fixtures.get_mut(&fixture_id) {
+            fx.verification = Some(status);
+        }
     }
 
     /// Real wall-clock seconds since this fixture's last event — `None` if
@@ -326,6 +384,7 @@ mod tests {
             },
             timestamp_ms: ts,
             shootout_goals: None,
+            seq: 0,
         }
     }
 

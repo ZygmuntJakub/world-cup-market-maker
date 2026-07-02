@@ -134,6 +134,17 @@ to a bot running on `:3000` — no CORS setup needed, just run the bot and
   `Score.PE` breakdown), O/U 2.5 from total goals. Realized P&L accrues to
   trading capital and settled books stop counting toward exposure, freeing
   risk capacity for matches still in play.
+- **On-chain verified settlement:** every settlement is then audited
+  against the Merkle root TxODDS anchors on Solana. The bot fetches a
+  proof from `/api/scores/stat-validation` and runs the deployed
+  `Txoracle` program's `validate_stat` instruction as a *read-only
+  simulation* — no wallet, no fees, no transactions (the fee payer is
+  TxODDS' own publisher account, unsigned; `sigVerify: false`). A green
+  "score verified on Solana · slot N" badge lands on the fixture card;
+  a mismatch raises a loud alert instead. P&L is cryptographically
+  auditable by anyone with an RPC endpoint. (`[solana]` in config;
+  Borsh encoding, PDA derivation, and the transaction wire format are
+  hand-rolled in `solana.rs` — no Solana SDK dependency.)
 
 ## Config (`config.toml`)
 
@@ -182,6 +193,7 @@ cargo test        # 75 tests: Poisson math, quoting multipliers, position
 | `GET /api/fixtures/snapshot` | Fixture ID → team names, for dashboard/API labels |
 | `GET /api/odds/stream` (SSE) | Live consensus 1X2 odds, filtered to `1X2_PARTICIPANT_RESULT` |
 | `GET /api/scores/stream` (SSE) | Live score, clock, match phase (`StatusId`), and play-by-play actions |
+| `GET /api/scores/stat-validation` | Merkle proof for a final-score stat — verified on-chain via `Txoracle::validate_stat` (read-only simulation) |
 
 ## TxLINE API feedback
 
@@ -196,5 +208,7 @@ cargo test        # 75 tests: Poisson math, quoting multipliers, position
   decided not to build on it, since the hackathon's judging criteria are
   entirely about TxLINE data integration, not on-chain settlement.
 - By contrast, `validate_stat` and the `daily_scores_merkle_roots` PDA *are*
-  well documented — a good foundation if a future track wants trustless
-  on-chain settlement without reverse-engineering anything.
+  well documented — good enough that we built trustless settlement
+  verification on them (see "On-chain verified settlement" above). One
+  gotcha: the `ts` argument must be the batch's `minTimestamp`, not the
+  event's own `Ts` — only the reference client reveals this.

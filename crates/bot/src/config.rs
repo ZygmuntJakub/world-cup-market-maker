@@ -7,6 +7,9 @@ pub struct Config {
     pub quoting: QuotingConfig,
     pub web: WebConfig,
     pub taker: TakerConfig,
+    /// Optional — defaults target devnet, matching the TxLINE dev feed.
+    #[serde(default)]
+    pub solana: SolanaConfig,
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -50,6 +53,46 @@ pub struct TakerConfig {
     pub max_stake_usdc: f64,
     /// RNG seed — fixed so a replayed demo reproduces the same trade sequence.
     pub seed: u64,
+}
+
+/// On-chain settlement verification (read-only `validate_stat` simulations
+/// against the Txoracle program — no wallet, no fees).
+#[derive(Debug, Deserialize, Clone)]
+pub struct SolanaConfig {
+    #[serde(default = "default_solana_enabled")]
+    pub enabled: bool,
+    /// Tried in order — public devnet RPCs individually flake (expired
+    /// certs, rate limits), so verification falls through the list.
+    #[serde(default = "default_solana_rpc")]
+    pub rpc_urls: Vec<String>,
+    /// Txoracle program id (default: devnet deployment).
+    #[serde(default = "default_solana_program")]
+    pub program_id: String,
+    /// Any funded system account — simulation needs an existing fee payer
+    /// but no signature. Default: TxODDS' oracle publisher.
+    #[serde(default = "default_solana_fee_payer")]
+    pub fee_payer: String,
+}
+
+fn default_solana_enabled() -> bool { true }
+fn default_solana_rpc() -> Vec<String> {
+    vec![
+        "https://api.devnet.solana.com".into(),
+        "https://solana-devnet.api.onfinality.io/public".into(),
+    ]
+}
+fn default_solana_program() -> String { "6pW64gN1s2uqjHkn1unFeEjAwJkPGHoppGvS715wyP2J".into() }
+fn default_solana_fee_payer() -> String { "7jKowNzrDTttsVEVGJzDpvX19H2hpWsxYcZix5feKxSg".into() }
+
+impl Default for SolanaConfig {
+    fn default() -> Self {
+        Self {
+            enabled: default_solana_enabled(),
+            rpc_urls: default_solana_rpc(),
+            program_id: default_solana_program(),
+            fee_payer: default_solana_fee_payer(),
+        }
+    }
 }
 
 impl Config {
