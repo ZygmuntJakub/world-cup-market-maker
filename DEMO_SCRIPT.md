@@ -5,7 +5,8 @@ The video is the single heaviest-weighted deliverable ("evaluated heavily based 
 **Recording setup:** 1080p screen capture + voiceover. Have three things ready before recording:
 1. Browser tab: live dashboard `http://144.91.101.159:3000/`
 2. Terminal, repo root, ready to run:
-   `cargo run -p bot -- --replay recordings/18172280_Netherlands_vs_Morocco.ndjson --replay-speed 40`
+   `cargo run --release -p bot -- --replay recordings/18172280_Netherlands_vs_Morocco.ndjson --replay-speed 60 --skip-prematch`
+   (`--skip-prematch` jumps straight to kickoff; rehearse the speed — 60× makes a 120'+pens match ≈ 3 min)
 3. Browser tab: `http://localhost:3000/` (dashboard over the replay)
 
 ---

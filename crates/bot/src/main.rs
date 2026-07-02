@@ -39,6 +39,11 @@ struct Args {
     #[arg(long, default_value = "1.0")]
     replay_speed: f64,
 
+    /// Skip the pre-match portion of a replay: everything before the first
+    /// in-play event is fed through instantly, pacing starts at kickoff.
+    #[arg(long)]
+    skip_prematch: bool,
+
     /// Tail a live --record directory (like `tail -f` across all its NDJSON
     /// files) and feed new lines into the engine. Lets a live bot run
     /// alongside a recorder process without opening its own TxLINE SSE
@@ -64,7 +69,7 @@ async fn main() -> anyhow::Result<()> {
     tracing::info!("Bot starting — capital {} USDC", cfg.risk.capital_usdc);
 
     if let Some(replay_path) = args.replay {
-        run_replay(&replay_path, args.replay_speed, cfg).await?;
+        run_replay(&replay_path, args.replay_speed, args.skip_prematch, cfg).await?;
         return Ok(());
     }
 
@@ -545,8 +550,20 @@ fn process_ndjson_event(
 
 /// Replays a recorded NDJSON file through the same engine used by `--run`,
 /// so a demo can show live-looking quotes from a match that already ended.
-async fn run_replay(path: &str, speed: f64, cfg: Config) -> anyhow::Result<()> {
+async fn run_replay(path: &str, speed: f64, skip_prematch: bool, cfg: Config) -> anyhow::Result<()> {
     tracing::info!("Replaying {path} at {speed}× speed...");
+
+    let skip_before_ts = if skip_prematch {
+        let kickoff = recorder::find_kickoff_ts(path)?;
+        match kickoff {
+            Some(ts) => tracing::info!("Skipping pre-match — pacing starts at kickoff (ts {ts})"),
+            None => tracing::warn!("--skip-prematch: no in-play event found; replaying everything unpaced"),
+        }
+        // A recording that never reaches kickoff has nothing worth pacing.
+        Some(kickoff.unwrap_or(u64::MAX))
+    } else {
+        None
+    };
 
     let engine = Arc::new(RwLock::new(engine::Engine::new(cfg.quoting.clone(), cfg.risk.clone())));
     let mut taker = taker::Taker::new(cfg.taker.clone());
@@ -565,7 +582,7 @@ async fn run_replay(path: &str, speed: f64, cfg: Config) -> anyhow::Result<()> {
     let mut n = 0u64;
     let mut since_print = 0u64;
 
-    recorder::replay(path, speed, |stream, data| {
+    recorder::replay(path, speed, skip_before_ts, |stream, data| {
         n += 1;
         {
             let mut eng = engine.write().unwrap();

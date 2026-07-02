@@ -52,6 +52,7 @@ cargo run -p bot -- --run                     # live: SSE → quotes → API on 
 | `--record <dir>` | Captures raw SSE to `<dir>/<fixtureId>_<teams>.ndjson`, one file per match. |
 | `--replay <file>` | Replays a recorded match through the same engine used by `--run`. Prints a live-looking dashboard and keeps the API serving after the match ends, so it stays testable post-tournament. |
 | `--replay-speed <f64>` | `0.0` = no delay (dump instantly), `1.0` = real time, `10.0` = 10× (default `1.0`). |
+| `--skip-prematch` | Feed the recording's pre-match hours through instantly; pacing starts at the first in-play event. |
 | `-c, --config <path>` | Config file path (default `config.toml`). |
 
 ### Getting TxLINE credentials
