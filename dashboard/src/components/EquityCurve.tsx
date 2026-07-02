@@ -7,7 +7,7 @@ const LINE = '#0d9668'
 
 const W = 640
 const H = 180
-const PAD = { top: 16, right: 88, bottom: 20, left: 52 }
+const PAD = { top: 16, right: 108, bottom: 20, left: 52 }
 
 interface Point {
   x: number
