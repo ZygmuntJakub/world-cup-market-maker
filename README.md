@@ -40,7 +40,7 @@ reproducible.
 ```bash
 cp config.toml.example config.toml
 # fill in [txline] jwt / api_token — see "Getting TxLINE credentials" below
-cargo test                                    # 74 tests
+cargo test                                    # 75 tests
 cargo run -p bot -- --run                     # live: SSE → quotes → API on :3000
 ```
 
@@ -168,7 +168,7 @@ scripts/
 ## Testing
 
 ```bash
-cargo test        # 74 tests: Poisson math, quoting multipliers, position
+cargo test        # 75 tests: Poisson math, quoting multipliers, position
                    # P&L/risk gating/settlement, engine wiring, API endpoints
 ```
 

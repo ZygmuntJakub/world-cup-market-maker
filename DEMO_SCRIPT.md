@@ -38,7 +38,7 @@ Narrate as it plays (watch for these beats):
 
 ## 3:40–4:30 — How TxLINE powers it (README architecture diagram or code)
 
-> "Two TxLINE SSE streams drive everything: consensus 1X2 odds, and the scores stream with clock, phase, and play-by-play actions. A Poisson goal model fits scoring rates against TxLINE's de-vigged consensus, then rescales them live by time and score state. Quoting is a chain of multipliers — entropy, danger, phase, divergence — all deterministic, all tested; 74 unit tests cover the math."
+> "Two TxLINE SSE streams drive everything: consensus 1X2 odds, and the scores stream with clock, phase, and play-by-play actions. A Poisson goal model fits scoring rates against TxLINE's de-vigged consensus, then rescales them live by time and score state. Quoting is a chain of multipliers — entropy, danger, phase, divergence — all deterministic, all tested; 75 unit tests cover the math."
 
 Show briefly: README pipeline diagram, `model.rs`/`quoting.rs` file tree, `cargo test` output.
 
@@ -54,6 +54,6 @@ End card: repo URL + live dashboard URL.
 
 - [ ] VPS dashboard shows finished matches with non-zero realized P&L and correct minutes/labels (deploy latest first)
 - [ ] Replay rehearsed once; know the timestamps of the goal and the finalisation
-- [ ] `cargo test` output fresh (74 passing) if showing it
+- [ ] `cargo test` output fresh (75 passing) if showing it
 - [ ] Repo flipped public + README renders correctly BEFORE recording the end card
 - [ ] Mic check; kill notifications
