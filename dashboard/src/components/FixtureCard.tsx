@@ -1,4 +1,5 @@
 import type { DashboardFixture, FixturePosition, LegQuote, PositionLeg } from '../types'
+import { DangerSparkline } from './Sparkline'
 
 const PHASE_DOT: Record<string, string> = {
   Regular: 'bg-emerald-500',
@@ -80,12 +81,17 @@ function skipReason(fixture: DashboardFixture): string {
   return 'not quoting — no market data yet'
 }
 
-export function FixtureCard({ fixture }: { fixture: DashboardFixture }) {
+export function FixtureCard({ fixture, onSelect }: { fixture: DashboardFixture; onSelect?: () => void }) {
   const { quote, stale, position } = fixture
   const hasPosition = position !== null && position.total_fills > 0
 
   return (
-    <div className={`rounded-lg border border-neutral-800 bg-neutral-900/60 p-4 ${stale ? 'opacity-40' : ''}`}>
+    <div
+      className={`cursor-pointer rounded-lg border border-neutral-800 bg-neutral-900/60 p-4 transition-colors hover:border-neutral-600 ${stale ? 'opacity-40' : ''}`}
+      onClick={onSelect}
+      role="button"
+      title="Open trader view — tape, spread breakdown, outcome risk"
+    >
       <div className="mb-2.5 flex items-baseline justify-between">
         <span className="flex items-center gap-1.5 text-sm font-semibold text-neutral-100">
           <span className={`inline-block h-1.5 w-1.5 rounded-full ${stale ? 'bg-neutral-600' : (PHASE_DOT[fixture.phase] ?? 'bg-neutral-500')}`} />
@@ -95,6 +101,13 @@ export function FixtureCard({ fixture }: { fixture: DashboardFixture }) {
           {fixture.minute}&prime; &nbsp; {fixture.home_goals}-{fixture.away_goals} &nbsp; {fixture.phase}
         </span>
       </div>
+
+      {fixture.in_running && !stale && fixture.danger_history.length > 2 && (
+        <div className="mb-2 flex items-center gap-2 text-[10px] uppercase tracking-wide text-neutral-600">
+          danger
+          <DangerSparkline samples={fixture.danger_history} />
+        </div>
+      )}
 
       {quote && !quote.skip && !stale ? (
         <>

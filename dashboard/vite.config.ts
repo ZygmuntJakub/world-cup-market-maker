@@ -15,6 +15,7 @@ export default defineConfig({
     // no CORS friction while iterating on the UI.
     proxy: {
       '/dashboard-data': 'http://localhost:3000',
+      '/dashboard-stream': 'http://localhost:3000',
       '/fixtures': 'http://localhost:3000',
       '/positions': 'http://localhost:3000',
       '/health': 'http://localhost:3000',

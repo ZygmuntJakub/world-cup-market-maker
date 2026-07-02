@@ -14,6 +14,8 @@ export interface Quote {
   under_25: LegQuote
   half_spread: number
   skip: boolean
+  /// The spread's "why": base × entropy × danger × phase × divergence.
+  multipliers: SpreadMultipliers
 }
 
 export type MatchPhase = 'Regular' | 'ExtraTime' | 'Penalties'
@@ -32,6 +34,45 @@ export interface FixturePosition {
   away: PositionLeg
   over_25: PositionLeg
   under_25: PositionLeg
+}
+
+export interface SpreadMultipliers {
+  entropy: number
+  danger: number
+  phase: number
+  divergence: number
+  total: number
+}
+
+export type TapeKind =
+  | 'goal' | 'card' | 'kickoff' | 'phase' | 'penalty' | 'finalised'
+  | 'fill' | 'fill_rejected' | 'settlement' | 'verified' | 'verify_failed'
+
+export interface TapeEvent {
+  fixture_id: number
+  label: string
+  timestamp_ms: number
+  minute: number
+  home_goals: number
+  away_goals: number
+  kind: TapeKind
+  detail: string
+}
+
+export interface OutcomeCell {
+  result: 'Home' | 'Draw' | 'Away'
+  over25: boolean
+  pnl_usdc: number
+}
+
+export interface FixtureTape {
+  fixture_id: number
+  label: string
+  tape: TapeEvent[]
+  outcome_matrix: OutcomeCell[]
+  quote_uptime_pct: number | null
+  quoting_ms: number
+  inplay_ms: number
 }
 
 export interface SettledMatch {
@@ -66,6 +107,9 @@ export interface DashboardFixture {
     slot: number | null
     reason: string | null
   } | null
+  /// Rolling danger-meter samples (oldest first) — the volatility signal
+  /// behind spread widening.
+  danger_history: number[]
   quote: Quote | null
   max_loss_usdc: number
   /// Mark-to-market P&L at the current fair value.
@@ -81,7 +125,11 @@ export interface DashboardData {
   realized_pnl_usdc: number
   unrealized_pnl_usdc: number
   exposure_pct: number
+  /// The configured worst-case exposure cap — headroom = cap − current.
+  max_exposure_pct: number
   /// Settled matches in settlement order — capital_after over these is
   /// the portfolio's equity curve.
   history: SettledMatch[]
+  /// Latest headline events, newest first — the alert ticker.
+  alerts: TapeEvent[]
 }

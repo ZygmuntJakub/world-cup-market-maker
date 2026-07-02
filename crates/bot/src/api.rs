@@ -11,14 +11,16 @@ use std::sync::{Arc, RwLock};
 use axum::{
     extract::{Path, State},
     http::StatusCode,
+    response::sse::{Event, KeepAlive, Sse},
     routing::get,
     Json, Router,
 };
+use futures_util::stream::Stream;
 use serde::Serialize;
 use tower_http::services::ServeDir;
 
-use crate::engine::Engine;
-use crate::position::{FixtureBook, LegBook};
+use crate::engine::{Engine, TapeEvent, TapeKind};
+use crate::position::{FixtureBook, Leg, LegBook, Outcome};
 use crate::quoting::{LegQuote, MarketQuote};
 
 /// The React dashboard build (`dashboard/` → `npm run build`) lands here.
@@ -40,6 +42,15 @@ pub type SharedLabels = Arc<RwLock<HashMap<i64, String>>>;
 pub struct AppState {
     pub engine: Arc<RwLock<Engine>>,
     pub labels: SharedLabels,
+    /// Serialized `DashboardDto` frames, pushed by `broadcast_loop`.
+    pub stream: tokio::sync::broadcast::Sender<String>,
+}
+
+impl AppState {
+    pub fn new(engine: Arc<RwLock<Engine>>, labels: SharedLabels) -> Self {
+        let (stream, _) = tokio::sync::broadcast::channel(16);
+        Self { engine, labels, stream }
+    }
 }
 
 pub fn router(state: AppState) -> Router {
@@ -47,10 +58,66 @@ pub fn router(state: AppState) -> Router {
         .route("/health", get(health))
         .route("/fixtures", get(list_fixtures))
         .route("/fixtures/:id", get(fixture_detail))
+        .route("/fixtures/:id/tape", get(fixture_tape))
         .route("/positions", get(positions))
         .route("/dashboard-data", get(dashboard_data))
+        .route("/dashboard-stream", get(dashboard_stream))
         .with_state(state)
         .fallback_service(ServeDir::new(STATIC_DIR))
+}
+
+/// How often the broadcaster checks the engine for changes. Frames are only
+/// sent when the engine revision moved, so idle periods cost nothing.
+const STREAM_TICK_MS: u64 = 400;
+
+/// Pushes a fresh dashboard frame to all SSE subscribers whenever the engine
+/// state changed. Spawned once alongside the API server.
+pub async fn broadcast_loop(state: AppState) {
+    let mut ticker = tokio::time::interval(std::time::Duration::from_millis(STREAM_TICK_MS));
+    let mut last_revision = u64::MAX;
+    loop {
+        ticker.tick().await;
+        if state.stream.receiver_count() == 0 {
+            continue;
+        }
+        let frame = {
+            let engine = state.engine.read().unwrap();
+            if engine.revision() == last_revision {
+                continue;
+            }
+            last_revision = engine.revision();
+            serde_json::to_string(&build_dashboard(&engine, &state.labels)).ok()
+        };
+        if let Some(json) = frame {
+            let _ = state.stream.send(json);
+        }
+    }
+}
+
+/// GET /dashboard-stream — the polling payload, pushed.
+async fn dashboard_stream(
+    State(state): State<AppState>,
+) -> Sse<impl Stream<Item = Result<Event, std::convert::Infallible>>> {
+    let rx = state.stream.subscribe();
+    // Send the current state immediately so the UI doesn't wait for the
+    // next change to paint.
+    let first = {
+        let engine = state.engine.read().unwrap();
+        serde_json::to_string(&build_dashboard(&engine, &state.labels)).unwrap_or_default()
+    };
+    let stream = async_stream::stream! {
+        yield Ok(Event::default().data(first));
+        let mut rx = rx;
+        loop {
+            match rx.recv().await {
+                Ok(json) => yield Ok(Event::default().data(json)),
+                // Lagged: skip to the freshest frame rather than erroring.
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    };
+    Sse::new(stream).keep_alive(KeepAlive::default())
 }
 
 fn label_for(labels: &SharedLabels, fixture_id: i64) -> String {
@@ -136,6 +203,17 @@ struct QuoteDto {
     under_25: LegQuoteDto,
     half_spread: f64,
     skip: bool,
+    /// The spread's "why": base × entropy × danger × phase × divergence.
+    multipliers: MultipliersDto,
+}
+
+#[derive(Serialize)]
+struct MultipliersDto {
+    entropy: f64,
+    danger: f64,
+    phase: f64,
+    divergence: f64,
+    total: f64,
 }
 
 impl From<&MarketQuote> for QuoteDto {
@@ -148,6 +226,13 @@ impl From<&MarketQuote> for QuoteDto {
             under_25: (&q.under_25).into(),
             half_spread: q.half_spread,
             skip: q.skip,
+            multipliers: MultipliersDto {
+                entropy: q.multipliers.entropy,
+                danger: q.multipliers.danger,
+                phase: q.multipliers.phase,
+                divergence: q.multipliers.divergence,
+                total: q.multipliers.total,
+            },
         }
     }
 }
@@ -274,6 +359,9 @@ struct DashboardFixtureDto {
     /// On-chain audit of the settled score against the Merkle root TxODDS
     /// anchors on Solana. `None` until the fixture finishes.
     verification: Option<VerificationDto>,
+    /// Rolling danger-meter samples (oldest first) — the volatility signal
+    /// behind spread widening.
+    danger_history: Vec<f64>,
     quote: Option<QuoteDto>,
     max_loss_usdc: f64,
     /// Mark-to-market P&L at the current fair value.
@@ -356,6 +444,49 @@ struct SettledMatchDto {
 }
 
 #[derive(Serialize)]
+struct TapeEventDto {
+    fixture_id: i64,
+    label: String,
+    timestamp_ms: u64,
+    minute: u32,
+    home_goals: u8,
+    away_goals: u8,
+    /// "goal" | "card" | "kickoff" | "phase" | "penalty" | "finalised" |
+    /// "fill" | "fill_rejected" | "settlement" | "verified" | "verify_failed"
+    kind: &'static str,
+    detail: String,
+}
+
+fn tape_kind_str(kind: TapeKind) -> &'static str {
+    match kind {
+        TapeKind::Goal => "goal",
+        TapeKind::Card => "card",
+        TapeKind::Kickoff => "kickoff",
+        TapeKind::Phase => "phase",
+        TapeKind::Penalty => "penalty",
+        TapeKind::Finalised => "finalised",
+        TapeKind::Fill => "fill",
+        TapeKind::FillRejected => "fill_rejected",
+        TapeKind::Settlement => "settlement",
+        TapeKind::Verified => "verified",
+        TapeKind::VerifyFailed => "verify_failed",
+    }
+}
+
+fn tape_dto(e: &TapeEvent, labels: &SharedLabels) -> TapeEventDto {
+    TapeEventDto {
+        fixture_id: e.fixture_id,
+        label: label_for(labels, e.fixture_id),
+        timestamp_ms: e.timestamp_ms,
+        minute: e.minute,
+        home_goals: e.home_goals,
+        away_goals: e.away_goals,
+        kind: tape_kind_str(e.kind),
+        detail: e.detail.clone(),
+    }
+}
+
+#[derive(Serialize)]
 struct DashboardDto {
     fixtures: Vec<DashboardFixtureDto>,
     capital_usdc: f64,
@@ -364,13 +495,17 @@ struct DashboardDto {
     realized_pnl_usdc: f64,
     unrealized_pnl_usdc: f64,
     exposure_pct: f64,
+    /// The configured worst-case exposure cap — headroom = cap − current.
+    max_exposure_pct: f64,
     /// Settled matches in settlement order — capital_after over these is
     /// the portfolio's equity curve.
     history: Vec<SettledMatchDto>,
+    /// Latest headline events (goals, results, settlements, audits),
+    /// newest first — the alert ticker.
+    alerts: Vec<TapeEventDto>,
 }
 
-async fn dashboard_data(State(state): State<AppState>) -> Json<DashboardDto> {
-    let engine = state.engine.read().unwrap();
+fn build_dashboard(engine: &Engine, labels: &SharedLabels) -> DashboardDto {
     let pm = engine.positions();
 
     let mut ids: Vec<i64> = engine.fixture_ids().copied().collect();
@@ -383,7 +518,7 @@ async fn dashboard_data(State(state): State<AppState>) -> Json<DashboardDto> {
             .map(|(b, fv)| b.unrealized_pnl(fv)).unwrap_or(0.0);
         Some(DashboardFixtureDto {
             fixture_id: fid,
-            label: label_for(&state.labels, fid),
+            label: label_for(labels, fid),
             minute: match_state.minute(),
             home_goals: match_state.home_goals,
             away_goals: match_state.away_goals,
@@ -392,6 +527,7 @@ async fn dashboard_data(State(state): State<AppState>) -> Json<DashboardDto> {
             stale: engine.seconds_since_last_update(fid).unwrap_or(0) > STALE_THRESHOLD_SECS,
             finished: engine.is_finished(fid),
             verification: engine.verification(fid).map(VerificationDto::from),
+            danger_history: engine.danger_history(fid),
             quote: engine.quote(fid).map(QuoteDto::from),
             max_loss_usdc: book.map(|b| b.max_loss()).unwrap_or(0.0),
             unrealized_pnl_usdc,
@@ -401,7 +537,7 @@ async fn dashboard_data(State(state): State<AppState>) -> Json<DashboardDto> {
 
     let history = engine.settlement_history().iter().map(|s| SettledMatchDto {
         fixture_id: s.fixture_id,
-        label: label_for(&state.labels, s.fixture_id),
+        label: label_for(labels, s.fixture_id),
         home_goals: s.home_goals,
         away_goals: s.away_goals,
         result: format!("{:?}", s.result),
@@ -411,15 +547,97 @@ async fn dashboard_data(State(state): State<AppState>) -> Json<DashboardDto> {
         timestamp_ms: s.timestamp_ms,
     }).collect();
 
-    Json(DashboardDto {
+    let alerts = engine.recent_alerts(15).into_iter()
+        .map(|e| tape_dto(e, labels))
+        .collect();
+
+    DashboardDto {
         unrealized_pnl_usdc: fixtures.iter().map(|f| f.unrealized_pnl_usdc).sum(),
         fixtures,
         capital_usdc: pm.capital_usdc,
         capital_start_usdc: engine.starting_capital(),
         realized_pnl_usdc: pm.realized_pnl,
         exposure_pct: pm.exposure_pct(),
+        max_exposure_pct: engine.max_exposure_pct(),
         history,
-    })
+        alerts,
+    }
+}
+
+async fn dashboard_data(State(state): State<AppState>) -> Json<DashboardDto> {
+    let engine = state.engine.read().unwrap();
+    Json(build_dashboard(&engine, &state.labels))
+}
+
+// ── GET /fixtures/:id/tape ───────────────────────────────────────────────────
+
+#[derive(Serialize)]
+struct OutcomeCellDto {
+    /// "Home" | "Draw" | "Away"
+    result: &'static str,
+    over25: bool,
+    pnl_usdc: f64,
+}
+
+#[derive(Serialize)]
+struct FixtureTapeDto {
+    fixture_id: i64,
+    label: String,
+    /// Full per-fixture tape, oldest first: match events interleaved with
+    /// our fills, the settlement, and the on-chain audit.
+    tape: Vec<TapeEventDto>,
+    /// Book P&L in each of the six real resolutions (3 results × 2 goal
+    /// totals) — how a market maker reads inventory risk.
+    outcome_matrix: Vec<OutcomeCellDto>,
+    /// Event-time share of in-play time we actually quoted.
+    quote_uptime_pct: Option<f64>,
+    quoting_ms: u64,
+    inplay_ms: u64,
+}
+
+async fn fixture_tape(
+    State(state): State<AppState>,
+    Path(fixture_id): Path<i64>,
+) -> Result<Json<FixtureTapeDto>, StatusCode> {
+    let engine = state.engine.read().unwrap();
+    if engine.match_state(fixture_id).is_none() {
+        return Err(StatusCode::NOT_FOUND);
+    }
+
+    let tape = engine.tape_for(fixture_id).into_iter()
+        .map(|e| tape_dto(e, &state.labels))
+        .collect();
+
+    let outcome_matrix = match engine.book(fixture_id) {
+        Some(book) => {
+            let mut cells = Vec::with_capacity(6);
+            for result in [Leg::Home, Leg::Draw, Leg::Away] {
+                for over25 in [false, true] {
+                    cells.push(OutcomeCellDto {
+                        result: match result {
+                            Leg::Home => "Home", Leg::Draw => "Draw", Leg::Away => "Away",
+                            _ => unreachable!(),
+                        },
+                        over25,
+                        pnl_usdc: book.pnl_if_outcome(Outcome { result, over25 }),
+                    });
+                }
+            }
+            cells
+        }
+        None => Vec::new(),
+    };
+
+    let (quoting_ms, inplay_ms) = engine.quote_uptime(fixture_id);
+    Ok(Json(FixtureTapeDto {
+        fixture_id,
+        label: label_for(&state.labels, fixture_id),
+        tape,
+        outcome_matrix,
+        quote_uptime_pct: (inplay_ms > 0).then(|| quoting_ms as f64 / inplay_ms as f64),
+        quoting_ms,
+        inplay_ms,
+    }))
 }
 
 // ── Tests ─────────────────────────────────────────────────────────────────────
@@ -458,10 +676,10 @@ mod tests {
     }
 
     fn state_with_engine(engine: Engine) -> AppState {
-        AppState {
-            engine: Arc::new(RwLock::new(engine)),
-            labels: Arc::new(RwLock::new(HashMap::from([(1i64, "Team_A_vs_Team_B".to_string())]))),
-        }
+        AppState::new(
+            Arc::new(RwLock::new(engine)),
+            Arc::new(RwLock::new(HashMap::from([(1i64, "Team_A_vs_Team_B".to_string())]))),
+        )
     }
 
     async fn body_json(response: axum::response::Response) -> serde_json::Value {

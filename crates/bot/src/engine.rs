@@ -12,7 +12,7 @@ use std::collections::HashMap;
 use std::time::Instant;
 
 use crate::config::{QuotingConfig, RiskConfig};
-use crate::model::{self, DangerMeter, FairValue, MatchState};
+use crate::model::{self, DangerMeter, FairValue, MatchPhase, MatchState};
 use crate::position::{Fill, FixtureBook, Leg, Outcome, PositionManager};
 use crate::quoting::{self, MarketQuote, QuoteContext};
 use crate::txline::{OddsSnapshot, ScoreAction, ScoreUpdate};
@@ -36,6 +36,12 @@ struct FixtureState {
     finished: bool,
     /// On-chain audit of the settled score (see `solana.rs`).
     verification: Option<VerificationStatus>,
+    /// (event_ts, danger score) samples for the volatility sparkline.
+    danger_history: std::collections::VecDeque<(u64, f64)>,
+    /// Event-time milliseconds this fixture spent in-play / actually quoted —
+    /// quote uptime is the market maker's "we don't pull markets" metric.
+    inplay_ms: u64,
+    quoting_ms: u64,
     fair: Option<FairValue>,
     quote: Option<MarketQuote>,
 }
@@ -59,6 +65,42 @@ pub struct SettlementToVerify {
     pub away_goals: u8,
     pub attempts: u32,
 }
+
+/// What a tape entry describes — match events interleaved with our own
+/// trading actions, the way a desk reads a session.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum TapeKind {
+    Goal,
+    Card,
+    Kickoff,
+    Phase,
+    Penalty,
+    Finalised,
+    Fill,
+    FillRejected,
+    Settlement,
+    Verified,
+    VerifyFailed,
+}
+
+/// One entry on the global tape.
+#[derive(Debug, Clone)]
+pub struct TapeEvent {
+    pub fixture_id: i64,
+    pub timestamp_ms: u64,
+    pub minute: u32,
+    pub home_goals: u8,
+    pub away_goals: u8,
+    pub kind: TapeKind,
+    pub detail: String,
+}
+
+/// Global tape capacity — ~20 concurrent fixtures × a full match of events.
+const TAPE_CAP: usize = 4000;
+/// Danger sparkline: one sample at most every this many event-ms.
+const DANGER_SAMPLE_MS: u64 = 15_000;
+/// Danger sparkline length per fixture.
+const DANGER_HISTORY_CAP: usize = 48;
 
 /// One settled match in the portfolio's history — the equity curve is
 /// `capital_after` over these, in settlement order.
@@ -86,6 +128,9 @@ impl Default for FixtureState {
             last_seen_wallclock: Instant::now(),
             finished: false,
             verification: None,
+            danger_history: std::collections::VecDeque::new(),
+            inplay_ms: 0,
+            quoting_ms: 0,
             fair: None,
             quote: None,
         }
@@ -101,6 +146,11 @@ pub struct Engine {
     pending_verifications: Vec<SettlementToVerify>,
     /// Every settled match in order — the portfolio's equity curve.
     history: Vec<SettledMatch>,
+    /// Match events interleaved with our fills, settlements, and audits.
+    tape: std::collections::VecDeque<TapeEvent>,
+    /// Bumped on every state change — cheap change detection for the SSE
+    /// broadcaster.
+    revision: u64,
 }
 
 impl Engine {
@@ -112,12 +162,36 @@ impl Engine {
             risk_cfg,
             pending_verifications: Vec::new(),
             history: Vec::new(),
+            tape: std::collections::VecDeque::new(),
+            revision: 0,
+        }
+    }
+
+    fn push_tape(&mut self, ev: TapeEvent) {
+        if self.tape.len() >= TAPE_CAP {
+            self.tape.pop_front();
+        }
+        self.tape.push_back(ev);
+    }
+
+    /// Accrues event-time into the in-play / actually-quoted counters, using
+    /// the state as it was *before* the event at `ts` arrived.
+    fn accrue_uptime(fx: &mut FixtureState, ts: u64) {
+        let prev = fx.last_event_ms;
+        if prev > 0 && ts > prev && fx.in_running {
+            let delta = ts - prev;
+            fx.inplay_ms += delta;
+            if fx.quote.as_ref().is_some_and(|q| !q.skip) {
+                fx.quoting_ms += delta;
+            }
         }
     }
 
     pub fn on_odds(&mut self, odds: &OddsSnapshot) {
         let ts = odds.timestamp_ms;
+        self.revision += 1;
         let fx = self.fixtures.entry(odds.fixture_id).or_default();
+        Self::accrue_uptime(fx, ts);
         fx.market_odds = Some((odds.home_odds, odds.draw_odds, odds.away_odds));
         fx.in_running = odds.in_running;
         fx.last_event_ms = ts;
@@ -128,12 +202,15 @@ impl Engine {
     pub fn on_score(&mut self, update: &ScoreUpdate) {
         let fid = update.fixture_id;
         let ts = update.timestamp_ms;
+        self.revision += 1;
         let fx = self.fixtures.entry(fid).or_default();
+        Self::accrue_uptime(fx, ts);
         // TxLINE zeroes Clock.Seconds in the full-time `clock_adjustment`
         // event, and ~1% of live events omit Clock entirely (parsed as 0).
         // A live match clock never returns to exactly 0:00, so keep the
         // established clock instead of regressing the displayed minute.
         let prev_clock = fx.match_state.clock_seconds;
+        let prev_phase = fx.match_state.phase.clone();
         fx.match_state = update.match_state.clone();
         if fx.match_state.clock_seconds == 0 && prev_clock > 0 {
             fx.match_state.clock_seconds = prev_clock;
@@ -144,6 +221,36 @@ impl Engine {
         }
         fx.last_event_ms = ts;
         fx.last_seen_wallclock = Instant::now();
+
+        // The tape: match events worth a desk's attention.
+        let minute = fx.match_state.minute();
+        let (h, a) = (fx.match_state.home_goals, fx.match_state.away_goals);
+        let tape_entry = match &update.action {
+            ScoreAction::Goal => Some((TapeKind::Goal, format!("GOAL — {h}-{a}"))),
+            ScoreAction::YellowCard => Some((TapeKind::Card, "yellow card".into())),
+            ScoreAction::RedCard => Some((TapeKind::Card, "RED CARD".into())),
+            ScoreAction::Kickoff => Some((TapeKind::Kickoff, "kickoff".into())),
+            ScoreAction::PenaltyOutcome { scored } => Some((
+                TapeKind::Penalty,
+                if *scored { "penalty scored".into() } else { "penalty missed".into() },
+            )),
+            ScoreAction::GameFinalised => Some((TapeKind::Finalised, format!("full time — {h}-{a} official"))),
+            ScoreAction::Substitution | ScoreAction::Other(_) => None,
+        };
+        // Post-shootout StatusIds map back to Regular — that "transition"
+        // is a wire artifact, not a phase a trader cares about.
+        let real_transition = fx.match_state.phase != prev_phase
+            && !(prev_phase == MatchPhase::Penalties && fx.match_state.phase == MatchPhase::Regular);
+        let phase_entry = real_transition.then(|| {
+            (TapeKind::Phase, format!("{:?} → {:?}", prev_phase, fx.match_state.phase))
+        });
+        for (kind, detail) in tape_entry.into_iter().chain(phase_entry) {
+            self.push_tape(TapeEvent {
+                fixture_id: fid, timestamp_ms: ts, minute,
+                home_goals: h, away_goals: a, kind, detail,
+            });
+        }
+        let fx = self.fixtures.get_mut(&fid).expect("fixture just inserted");
 
         if matches!(update.action, ScoreAction::GameFinalised) {
             fx.in_running = false; // the result is official — stop quoting
@@ -181,6 +288,14 @@ impl Engine {
                 "Fixture {fid} finalised {}-{} — settled {:?} for {pnl:+.2} USDC realized",
                 update.home_goals, update.away_goals, outcome.result
             );
+            if first_finalisation {
+                self.push_tape(TapeEvent {
+                    fixture_id: fid, timestamp_ms: ts, minute,
+                    home_goals: h, away_goals: a,
+                    kind: TapeKind::Settlement,
+                    detail: format!("book settled {:?} · {pnl:+.2} USDC realized", outcome.result),
+                });
+            }
         }
 
         self.recompute(fid);
@@ -212,6 +327,17 @@ impl Engine {
             in_running: fx.in_running,
         };
         let quote = quoting::compute_quote(&ctx, cfg);
+
+        // Sample the danger meter for the volatility sparkline, throttled
+        // in event time so a quiet spell doesn't flood the buffer.
+        let due = fx.danger_history.back()
+            .is_none_or(|(t, _)| fx.last_event_ms.saturating_sub(*t) >= DANGER_SAMPLE_MS);
+        if due && fx.in_running {
+            if fx.danger_history.len() >= DANGER_HISTORY_CAP {
+                fx.danger_history.pop_front();
+            }
+            fx.danger_history.push_back((fx.last_event_ms, danger_score));
+        }
 
         fx.fair = Some(fair);
         fx.quote = Some(quote);
@@ -259,9 +385,61 @@ impl Engine {
 
     /// Records the on-chain verification outcome for a settled fixture.
     pub fn set_verification(&mut self, fixture_id: i64, status: VerificationStatus) {
+        self.revision += 1;
+        let (kind, detail) = match &status {
+            VerificationStatus::Verified { slot } =>
+                (TapeKind::Verified, format!("score verified on Solana · slot {slot}")),
+            VerificationStatus::Failed { reason } =>
+                (TapeKind::VerifyFailed, format!("on-chain verification failed: {reason}")),
+            VerificationStatus::Pending => (TapeKind::Verified, String::new()),
+        };
         if let Some(fx) = self.fixtures.get_mut(&fixture_id) {
-            fx.verification = Some(status);
+            let (minute, h, a) = (fx.match_state.minute(), fx.match_state.home_goals, fx.match_state.away_goals);
+            let ts = fx.last_event_ms;
+            fx.verification = Some(status.clone());
+            if !matches!(status, VerificationStatus::Pending) {
+                self.push_tape(TapeEvent {
+                    fixture_id, timestamp_ms: ts, minute,
+                    home_goals: h, away_goals: a, kind, detail,
+                });
+            }
         }
+    }
+
+    /// Tape entries for one fixture, oldest first.
+    pub fn tape_for(&self, fixture_id: i64) -> Vec<&TapeEvent> {
+        self.tape.iter().filter(|e| e.fixture_id == fixture_id).collect()
+    }
+
+    /// The most recent headline events across all fixtures (goals, results,
+    /// settlements, audits), newest first — the alert ticker.
+    pub fn recent_alerts(&self, limit: usize) -> Vec<&TapeEvent> {
+        self.tape.iter().rev()
+            .filter(|e| matches!(e.kind,
+                TapeKind::Goal | TapeKind::Finalised | TapeKind::Settlement
+                | TapeKind::Verified | TapeKind::VerifyFailed | TapeKind::FillRejected))
+            .take(limit)
+            .collect()
+    }
+
+    /// Danger-meter samples for the volatility sparkline, oldest first.
+    pub fn danger_history(&self, fixture_id: i64) -> Vec<f64> {
+        self.fixtures.get(&fixture_id)
+            .map(|fx| fx.danger_history.iter().map(|(_, s)| *s).collect())
+            .unwrap_or_default()
+    }
+
+    /// (actually-quoted ms, in-play ms) — quote uptime, the "we don't pull
+    /// markets" metric.
+    pub fn quote_uptime(&self, fixture_id: i64) -> (u64, u64) {
+        self.fixtures.get(&fixture_id)
+            .map(|fx| (fx.quoting_ms, fx.inplay_ms))
+            .unwrap_or((0, 0))
+    }
+
+    /// Monotone state-change counter — cheap change detection for SSE.
+    pub fn revision(&self) -> u64 {
+        self.revision
     }
 
     /// Settled matches in settlement order — the portfolio's equity curve.
@@ -272,6 +450,11 @@ impl Engine {
     /// Starting trading capital, the equity curve's origin.
     pub fn starting_capital(&self) -> f64 {
         self.risk_cfg.capital_usdc
+    }
+
+    /// The configured worst-case exposure cap, as a fraction of capital.
+    pub fn max_exposure_pct(&self) -> f64 {
+        self.risk_cfg.max_exposure_pct
     }
 
     /// Real wall-clock seconds since this fixture's last event — `None` if
@@ -318,11 +501,30 @@ impl Engine {
     /// `RiskConfig.max_exposure_pct`. Returns whether it was accepted —
     /// this is how the bot declines a trade once it's out of risk capacity.
     pub fn try_apply_fill(&mut self, fill: &Fill) -> bool {
-        if self.positions.would_breach_max_exposure(fill, &self.risk_cfg) {
-            return false;
+        self.revision += 1;
+        let accepted = !self.positions.would_breach_max_exposure(fill, &self.risk_cfg);
+        if accepted {
+            self.positions.apply_fill(fill);
         }
-        self.positions.apply_fill(fill);
-        true
+        let (minute, h, a) = self.fixtures.get(&fill.fixture_id)
+            .map(|fx| (fx.match_state.minute(), fx.match_state.home_goals, fx.match_state.away_goals))
+            .unwrap_or((0, 0, 0));
+        let side = match fill.direction {
+            crate::position::Direction::Long => "hit our ask",
+            crate::position::Direction::Short => "lifted our bid",
+        };
+        self.push_tape(TapeEvent {
+            fixture_id: fill.fixture_id,
+            timestamp_ms: fill.timestamp_ms,
+            minute, home_goals: h, away_goals: a,
+            kind: if accepted { TapeKind::Fill } else { TapeKind::FillRejected },
+            detail: if accepted {
+                format!("taker {side} {:?} · {:.2} USDC @ {:.3}", fill.leg, fill.stake, fill.probability)
+            } else {
+                format!("REJECTED {:?} {:.2} USDC — exposure cap", fill.leg, fill.stake)
+            },
+        });
+        accepted
     }
 
     pub fn book(&self, fixture_id: i64) -> Option<&FixtureBook> {
@@ -464,6 +666,44 @@ mod tests {
         assert_eq!(history[0].trades, 1);
         assert!((history[0].realized_pnl - 50.0).abs() < 1e-9);
         assert!((history[0].capital_after - 1050.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn test_tape_interleaves_match_events_and_fills() {
+        use crate::position::Direction;
+        let mut engine = Engine::new(test_quoting_cfg(), test_risk_cfg());
+        engine.on_odds(&odds(1, 1000));
+        engine.on_score(&score(1, 2000, ScoreAction::Goal, 600));
+        engine.try_apply_fill(&Fill {
+            fixture_id: 1, leg: Leg::Home, direction: Direction::Long,
+            probability: 0.5, stake: 20.0, timestamp_ms: 3000,
+        });
+        let kinds: Vec<TapeKind> = engine.tape_for(1).iter().map(|e| e.kind).collect();
+        assert_eq!(kinds, vec![TapeKind::Goal, TapeKind::Fill]);
+        assert!(engine.tape_for(1)[0].detail.contains("GOAL"));
+
+        // Alerts surface goals but not routine accepted fills.
+        let alerts = engine.recent_alerts(10);
+        assert_eq!(alerts.len(), 1);
+        assert_eq!(alerts[0].kind, TapeKind::Goal);
+    }
+
+    #[test]
+    fn test_quote_uptime_accrues_only_in_play() {
+        let mut engine = Engine::new(test_quoting_cfg(), test_risk_cfg());
+        // Pre-match odds (in_running=false): no uptime accrues.
+        engine.on_odds(&OddsSnapshot {
+            fixture_id: 1, home_odds: 1.8, draw_odds: 3.2, away_odds: 8.0,
+            in_running: false, timestamp_ms: 1_000,
+        });
+        engine.on_odds(&odds(1, 61_000)); // flips in-running; 60s were pre-match
+        assert_eq!(engine.quote_uptime(1), (0, 0));
+
+        // Next 30s were in-running and quoted.
+        engine.on_score(&score(1, 91_000, ScoreAction::Other("shot".into()), 300));
+        let (quoted, inplay) = engine.quote_uptime(1);
+        assert_eq!(inplay, 30_000);
+        assert_eq!(quoted, 30_000);
     }
 
     #[test]

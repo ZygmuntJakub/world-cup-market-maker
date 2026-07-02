@@ -31,13 +31,39 @@ export function PortfolioBar({ data }: { data: DashboardData }) {
         value={pnlText(data.unrealized_pnl_usdc)}
         valueClass={pnlColor(data.unrealized_pnl_usdc)}
       />
-      <Stat
-        label="Exposure"
-        value={`${(data.exposure_pct * 100).toFixed(1)}%`}
-        valueClass={exposureColor(data.exposure_pct)}
-      />
+      <div className="flex flex-col gap-0.5">
+        <div className="text-[11px] uppercase tracking-wide text-neutral-500">
+          Risk budget · cap {(data.max_exposure_pct * 100).toFixed(0)}%
+        </div>
+        <div className="flex items-center gap-2">
+          <span className={`text-lg font-semibold ${exposureColor(data.exposure_pct)}`}>
+            {(data.exposure_pct * 100).toFixed(1)}%
+          </span>
+          <HeadroomMeter used={data.exposure_pct} cap={data.max_exposure_pct} />
+        </div>
+      </div>
       <Stat label="Fixtures" value={String(data.fixtures.length)} />
     </div>
+  )
+}
+
+/// Worst-case exposure vs the configured cap. Yellow from 70% of the cap,
+/// red from 90% — matching the engine's RiskConfig thresholds.
+function HeadroomMeter({ used, cap }: { used: number; cap: number }) {
+  const frac = cap > 0 ? Math.min(used / cap, 1) : 0
+  const color = frac >= 0.9 ? 'bg-red-500' : frac >= 0.7 ? 'bg-amber-400' : 'bg-emerald-500'
+  return (
+    <span
+      className="inline-block h-2 w-24 overflow-hidden rounded-full bg-neutral-800"
+      title={`${(used * 100).toFixed(1)}% of capital at worst-case risk — cap ${(cap * 100).toFixed(0)}%`}
+      role="meter"
+      aria-valuemin={0}
+      aria-valuemax={1}
+      aria-valuenow={frac}
+      aria-label="risk budget used"
+    >
+      <span className={`block h-full ${color}`} style={{ width: `${frac * 100}%` }} />
+    </span>
   )
 }
 

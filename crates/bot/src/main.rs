@@ -420,7 +420,8 @@ async fn run_live(cfg: Config) -> anyhow::Result<()> {
     );
 
     {
-        let state = api::AppState { engine: engine.clone(), labels: labels.clone() };
+        let state = api::AppState::new(engine.clone(), labels.clone());
+        tokio::spawn(api::broadcast_loop(state.clone()));
         let port = cfg.web.port;
         tokio::spawn(async move { spawn_api_server(state, port).await; });
     }
@@ -684,7 +685,8 @@ async fn run_replay(path: &str, speed: f64, skip_prematch: bool, cfg: Config) ->
     ));
 
     {
-        let state = api::AppState { engine: engine.clone(), labels: labels.clone() };
+        let state = api::AppState::new(engine.clone(), labels.clone());
+        tokio::spawn(api::broadcast_loop(state.clone()));
         let port = cfg.web.port;
         tokio::spawn(async move { spawn_api_server(state, port).await; });
     }
@@ -817,7 +819,8 @@ async fn run_tail(dir: &str, cfg: Config) -> anyhow::Result<()> {
     let mut taker = taker::Taker::new(cfg.taker.clone());
 
     {
-        let state = api::AppState { engine: engine.clone(), labels: labels.clone() };
+        let state = api::AppState::new(engine.clone(), labels.clone());
+        tokio::spawn(api::broadcast_loop(state.clone()));
         let port = cfg.web.port;
         tokio::spawn(async move { spawn_api_server(state, port).await; });
     }
