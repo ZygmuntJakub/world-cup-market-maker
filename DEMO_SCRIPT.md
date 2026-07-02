@@ -5,8 +5,8 @@ The video is the single heaviest-weighted deliverable ("evaluated heavily based 
 **Recording setup:** 1080p screen capture + voiceover. Have three things ready before recording:
 1. Browser tab: live dashboard `http://144.91.101.159:3000/`
 2. Terminal, repo root, ready to run:
-   `cargo run --release -p bot -- --replay recordings/18172280_Netherlands_vs_Morocco.ndjson --replay-speed 60 --skip-prematch`
-   (`--skip-prematch` jumps straight to kickoff; rehearse the speed — 60× makes a 120'+pens match ≈ 3 min)
+   `cargo run --release -p bot -- --replay recordings/18172280_Netherlands_vs_Morocco.ndjson --replay-speed 100 --skip-prematch`
+   (measured: the full 120'+pens match takes ~5.7 min at 60×, so 100× ≈ 3.5 min — rehearse once)
 3. Browser tab: `http://localhost:3000/` (dashboard over the replay)
 
 ---
@@ -50,6 +50,26 @@ Show briefly: README pipeline diagram, `model.rs`/`quoting.rs` file tree, `cargo
 End card: repo URL + live dashboard URL.
 
 ---
+
+## Netherlands–Morocco beat sheet (at `--replay-speed 100 --skip-prematch`)
+
+Measured full run: ~5.7 min at 60× → expect ~3.5 min at 100×. Order of
+beats (times approximate, gap-capping compresses quiet stretches):
+
+| ~when (100×) | what happens | narration beat |
+|---|---|---|
+| 0:00–0:40 | pre-kick coverage, "not quoting — match hasn't started yet" | bot refuses pre-match odds |
+| ~0:40 | kickoff — quotes appear on all five legs | spread multipliers live |
+| ~1:35 | **GOAL Netherlands 1-0** (73') | post-goal blackout: spread jumps 3× |
+| ~1:55 | **GOAL Morocco 1-1** (~91' equalizer!) | blackout again, entropy spikes |
+| ~2:10 | extra time | phase multiplier widens quotes |
+| ~2:40 | penalty shootout | quoting stops, O/U settled from score |
+| ~3:15 | `game_finalised` → book settles, realized P&L lands | settlement + capital update |
+
+The match settles slightly negative (−6.55 USDC) — use it: "a chaotic
+penalties match, and the risk gate capped the damage to single digits;
+across the tournament the portfolio is up ~800." Point at the VPS
+dashboard's aggregate P&L for the profitable big picture.
 
 ## Pre-recording checklist
 
