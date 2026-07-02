@@ -34,6 +34,19 @@ export interface FixturePosition {
   under_25: PositionLeg
 }
 
+export interface SettledMatch {
+  fixture_id: number
+  label: string
+  home_goals: number
+  away_goals: number
+  /// Winning 1X2 leg: "Home" | "Draw" | "Away".
+  result: string
+  trades: number
+  realized_pnl_usdc: number
+  capital_after_usdc: number
+  timestamp_ms: number
+}
+
 export interface DashboardFixture {
   fixture_id: number
   label: string
@@ -63,7 +76,12 @@ export interface DashboardFixture {
 export interface DashboardData {
   fixtures: DashboardFixture[]
   capital_usdc: number
+  /// The equity curve's origin.
+  capital_start_usdc: number
   realized_pnl_usdc: number
   unrealized_pnl_usdc: number
   exposure_pct: number
+  /// Settled matches in settlement order — capital_after over these is
+  /// the portfolio's equity curve.
+  history: SettledMatch[]
 }

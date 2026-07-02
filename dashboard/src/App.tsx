@@ -1,6 +1,7 @@
 import { useDashboardData } from './hooks/useDashboardData'
 import { PortfolioBar } from './components/PortfolioBar'
 import { FixtureCard } from './components/FixtureCard'
+import { EquityCurve, SettledMatchesTable } from './components/EquityCurve'
 import type { DashboardFixture } from './types'
 
 // Live matches first, then upcoming, then ended — so the fixtures you
@@ -37,6 +38,7 @@ function App() {
       </header>
 
       {data && <PortfolioBar data={data} />}
+      {data && <EquityCurve data={data} />}
 
       {data && data.fixtures.length === 0 && (
         <div className="p-10 text-center text-neutral-500">
@@ -51,6 +53,8 @@ function App() {
           ))}
         </div>
       )}
+
+      {data && <SettledMatchesTable data={data} />}
     </div>
   )
 }

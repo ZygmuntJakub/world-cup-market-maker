@@ -60,6 +60,20 @@ pub struct SettlementToVerify {
     pub attempts: u32,
 }
 
+/// One settled match in the portfolio's history — the equity curve is
+/// `capital_after` over these, in settlement order.
+#[derive(Debug, Clone)]
+pub struct SettledMatch {
+    pub fixture_id: i64,
+    pub timestamp_ms: u64,
+    pub home_goals: u8,
+    pub away_goals: u8,
+    pub result: Leg,
+    pub trades: u32,
+    pub realized_pnl: f64,
+    pub capital_after: f64,
+}
+
 impl Default for FixtureState {
     fn default() -> Self {
         Self {
@@ -85,6 +99,8 @@ pub struct Engine {
     risk_cfg: RiskConfig,
     /// Settlements awaiting on-chain verification, drained by the verifier.
     pending_verifications: Vec<SettlementToVerify>,
+    /// Every settled match in order — the portfolio's equity curve.
+    history: Vec<SettledMatch>,
 }
 
 impl Engine {
@@ -95,6 +111,7 @@ impl Engine {
             quoting_cfg,
             risk_cfg,
             pending_verifications: Vec::new(),
+            history: Vec::new(),
         }
     }
 
@@ -131,7 +148,8 @@ impl Engine {
         if matches!(update.action, ScoreAction::GameFinalised) {
             fx.in_running = false; // the result is official — stop quoting
             fx.finished = true;
-            if fx.verification.is_none() {
+            let first_finalisation = fx.verification.is_none();
+            if first_finalisation {
                 fx.verification = Some(VerificationStatus::Pending);
                 self.pending_verifications.push(SettlementToVerify {
                     fixture_id: fid,
@@ -143,6 +161,22 @@ impl Engine {
             }
             let outcome = final_outcome(&fx.match_state, update.shootout_goals);
             let pnl = self.positions.settle_fixture(fid, outcome);
+            if first_finalisation {
+                let trades = self.positions.book(fid).map(|b| {
+                    b.home.fill_count + b.draw.fill_count + b.away.fill_count
+                        + b.over25.fill_count + b.under25.fill_count
+                }).unwrap_or(0);
+                self.history.push(SettledMatch {
+                    fixture_id: fid,
+                    timestamp_ms: ts,
+                    home_goals: update.home_goals,
+                    away_goals: update.away_goals,
+                    result: outcome.result,
+                    trades,
+                    realized_pnl: pnl,
+                    capital_after: self.positions.capital_usdc,
+                });
+            }
             tracing::info!(
                 "Fixture {fid} finalised {}-{} — settled {:?} for {pnl:+.2} USDC realized",
                 update.home_goals, update.away_goals, outcome.result
@@ -228,6 +262,16 @@ impl Engine {
         if let Some(fx) = self.fixtures.get_mut(&fixture_id) {
             fx.verification = Some(status);
         }
+    }
+
+    /// Settled matches in settlement order — the portfolio's equity curve.
+    pub fn settlement_history(&self) -> &[SettledMatch] {
+        &self.history
+    }
+
+    /// Starting trading capital, the equity curve's origin.
+    pub fn starting_capital(&self) -> f64 {
+        self.risk_cfg.capital_usdc
     }
 
     /// Real wall-clock seconds since this fixture's last event — `None` if
@@ -412,6 +456,14 @@ mod tests {
         // A duplicate finalisation event must not settle twice.
         engine.on_score(&fin);
         assert!((engine.positions().realized_pnl - 50.0).abs() < 1e-9);
+
+        // Exactly one history entry, carrying the post-settlement capital.
+        let history = engine.settlement_history();
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].fixture_id, 1);
+        assert_eq!(history[0].trades, 1);
+        assert!((history[0].realized_pnl - 50.0).abs() < 1e-9);
+        assert!((history[0].capital_after - 1050.0).abs() < 1e-9);
     }
 
     #[test]

@@ -342,12 +342,31 @@ impl From<&FixtureBook> for FixturePositionDto {
 }
 
 #[derive(Serialize)]
+struct SettledMatchDto {
+    fixture_id: i64,
+    label: String,
+    home_goals: u8,
+    away_goals: u8,
+    /// Winning 1X2 leg: "Home" | "Draw" | "Away".
+    result: String,
+    trades: u32,
+    realized_pnl_usdc: f64,
+    capital_after_usdc: f64,
+    timestamp_ms: u64,
+}
+
+#[derive(Serialize)]
 struct DashboardDto {
     fixtures: Vec<DashboardFixtureDto>,
     capital_usdc: f64,
+    /// The equity curve's origin.
+    capital_start_usdc: f64,
     realized_pnl_usdc: f64,
     unrealized_pnl_usdc: f64,
     exposure_pct: f64,
+    /// Settled matches in settlement order — capital_after over these is
+    /// the portfolio's equity curve.
+    history: Vec<SettledMatchDto>,
 }
 
 async fn dashboard_data(State(state): State<AppState>) -> Json<DashboardDto> {
@@ -380,12 +399,26 @@ async fn dashboard_data(State(state): State<AppState>) -> Json<DashboardDto> {
         })
     }).collect();
 
+    let history = engine.settlement_history().iter().map(|s| SettledMatchDto {
+        fixture_id: s.fixture_id,
+        label: label_for(&state.labels, s.fixture_id),
+        home_goals: s.home_goals,
+        away_goals: s.away_goals,
+        result: format!("{:?}", s.result),
+        trades: s.trades,
+        realized_pnl_usdc: s.realized_pnl,
+        capital_after_usdc: s.capital_after,
+        timestamp_ms: s.timestamp_ms,
+    }).collect();
+
     Json(DashboardDto {
         unrealized_pnl_usdc: fixtures.iter().map(|f| f.unrealized_pnl_usdc).sum(),
         fixtures,
         capital_usdc: pm.capital_usdc,
+        capital_start_usdc: engine.starting_capital(),
         realized_pnl_usdc: pm.realized_pnl,
         exposure_pct: pm.exposure_pct(),
+        history,
     })
 }
 
