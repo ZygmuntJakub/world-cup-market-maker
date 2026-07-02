@@ -82,7 +82,15 @@ impl Engine {
         let fid = update.fixture_id;
         let ts = update.timestamp_ms;
         let fx = self.fixtures.entry(fid).or_default();
+        // TxLINE zeroes Clock.Seconds in the full-time `clock_adjustment`
+        // event, and ~1% of live events omit Clock entirely (parsed as 0).
+        // A live match clock never returns to exactly 0:00, so keep the
+        // established clock instead of regressing the displayed minute.
+        let prev_clock = fx.match_state.clock_seconds;
         fx.match_state = update.match_state.clone();
+        if fx.match_state.clock_seconds == 0 && prev_clock > 0 {
+            fx.match_state.clock_seconds = prev_clock;
+        }
         fx.danger.push(danger_action_key(&update.action), ts);
         if matches!(update.action, ScoreAction::Goal) {
             fx.last_goal_ms = ts;
@@ -275,6 +283,21 @@ mod tests {
             },
             timestamp_ms: ts,
         }
+    }
+
+    #[test]
+    fn test_zero_clock_does_not_reset_established_clock() {
+        // TxLINE sends a `clock_adjustment` with Clock.Seconds=0 at full time,
+        // and ~1% of live score events carry no Clock at all (parsed as 0).
+        // Neither may drag an established match clock back to minute 0.
+        let mut engine = Engine::new(test_quoting_cfg(), test_risk_cfg());
+        engine.on_score(&score(1, 1000, ScoreAction::Goal, 5700));
+        engine.on_score(&score(1, 2000, ScoreAction::Other("clock_adjustment".into()), 0));
+        assert_eq!(engine.match_state(1).unwrap().clock_seconds, 5700);
+
+        // A genuine (non-zero) backwards adjustment must still be applied.
+        engine.on_score(&score(1, 3000, ScoreAction::Other("clock_adjustment".into()), 5640));
+        assert_eq!(engine.match_state(1).unwrap().clock_seconds, 5640);
     }
 
     #[test]

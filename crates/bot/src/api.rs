@@ -31,10 +31,15 @@ const STATIC_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/static");
 /// growing, since the engine gets no explicit "match over" signal.
 const STALE_THRESHOLD_SECS: u64 = 180;
 
+/// Fixture labels resolve over time — new knockout fixtures enter the TxLINE
+/// snapshot days after they first appear in the odds feed — so the map is
+/// shared behind a lock and refreshed periodically by the running mode.
+pub type SharedLabels = Arc<RwLock<HashMap<i64, String>>>;
+
 #[derive(Clone)]
 pub struct AppState {
     pub engine: Arc<RwLock<Engine>>,
-    pub labels: Arc<HashMap<i64, String>>,
+    pub labels: SharedLabels,
 }
 
 pub fn router(state: AppState) -> Router {
@@ -48,8 +53,9 @@ pub fn router(state: AppState) -> Router {
         .fallback_service(ServeDir::new(STATIC_DIR))
 }
 
-fn label_for(labels: &HashMap<i64, String>, fixture_id: i64) -> String {
-    labels.get(&fixture_id).cloned().unwrap_or_else(|| format!("fixture_{fixture_id}"))
+fn label_for(labels: &SharedLabels, fixture_id: i64) -> String {
+    labels.read().unwrap().get(&fixture_id).cloned()
+        .unwrap_or_else(|| format!("fixture_{fixture_id}"))
 }
 
 // ── GET /health ──────────────────────────────────────────────────────────────
@@ -394,7 +400,7 @@ mod tests {
     fn state_with_engine(engine: Engine) -> AppState {
         AppState {
             engine: Arc::new(RwLock::new(engine)),
-            labels: Arc::new(HashMap::from([(1i64, "Team_A_vs_Team_B".to_string())])),
+            labels: Arc::new(RwLock::new(HashMap::from([(1i64, "Team_A_vs_Team_B".to_string())]))),
         }
     }
 

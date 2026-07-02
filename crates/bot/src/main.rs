@@ -117,14 +117,51 @@ async fn fetch_fixture_labels(cfg: &config::TxLineConfig) -> HashMap<i64, String
 /// forgotten about. Never fails — returns an empty map on any I/O error.
 fn labels_from_recordings_dir(dir: &str) -> HashMap<i64, String> {
     let Ok(entries) = std::fs::read_dir(dir) else { return HashMap::new() };
-    entries.flatten().filter_map(|entry| {
-        let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) != Some("ndjson") { return None; }
-        let stem = path.file_stem()?.to_str()?;
-        let (id_str, label) = stem.split_once('_')?;
-        let fixture_id = id_str.parse::<i64>().ok()?;
-        Some((fixture_id, label.to_string()))
-    }).collect()
+    entries.flatten()
+        .filter_map(|entry| label_from_recording_path(&entry.path()))
+        .collect()
+}
+
+/// Parses one `<id>_<label>.ndjson` recording path into (FixtureId, label).
+fn label_from_recording_path(path: &std::path::Path) -> Option<(i64, String)> {
+    if path.extension().and_then(|e| e.to_str()) != Some("ndjson") { return None; }
+    let stem = path.file_stem()?.to_str()?;
+    let (id_str, label) = stem.split_once('_')?;
+    let fixture_id = id_str.parse::<i64>().ok()?;
+    // `<id>_fixture_<id>.ndjson` means the recorder couldn't resolve a
+    // name at creation time — that's not a name, and read_dir order must
+    // not let it shadow a properly named file for the same fixture.
+    if label == format!("fixture_{fixture_id}") { return None; }
+    Some((fixture_id, label.to_string()))
+}
+
+/// How often the label map is re-resolved against the live snapshot. New
+/// knockout fixtures show up in the odds feed before the snapshot knows
+/// their team names, so a one-shot fetch at startup goes stale.
+const LABEL_REFRESH_SECS: u64 = 300;
+
+/// Periodically re-resolves fixture labels: live snapshot, plus recording
+/// filenames when tailing a `--record` directory. Fresh names win; fixtures
+/// the snapshot has since forgotten keep their existing label.
+fn spawn_label_refresh(
+    labels: api::SharedLabels,
+    txline_cfg: config::TxLineConfig,
+    recordings_dir: Option<String>,
+) {
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(std::time::Duration::from_secs(LABEL_REFRESH_SECS));
+        ticker.tick().await; // first tick fires immediately; startup already fetched
+        loop {
+            ticker.tick().await;
+            let mut fresh = recordings_dir.as_deref()
+                .map(labels_from_recordings_dir)
+                .unwrap_or_default();
+            fresh.extend(fetch_fixture_labels(&txline_cfg).await);
+            if !fresh.is_empty() {
+                labels.write().unwrap().extend(fresh);
+            }
+        }
+    });
 }
 
 // ── Dashboard ─────────────────────────────────────────────────────────────────
@@ -221,7 +258,9 @@ enum Event {
 }
 
 async fn run_live(cfg: Config) -> anyhow::Result<()> {
-    let labels = Arc::new(fetch_fixture_labels(&cfg.txline).await);
+    let labels: api::SharedLabels =
+        Arc::new(RwLock::new(fetch_fixture_labels(&cfg.txline).await));
+    spawn_label_refresh(labels.clone(), cfg.txline.clone(), None);
     let client = txline::TxLineClient::new(cfg.txline.clone());
 
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Event>();
@@ -273,19 +312,19 @@ async fn run_live(cfg: Config) -> anyhow::Result<()> {
                     Some(Event::Odds(o)) => {
                         let mut eng = engine.write().unwrap();
                         eng.on_odds(&o);
-                        maybe_taker_trade(&mut eng, &mut taker, o.fixture_id, o.timestamp_ms, &labels);
+                        maybe_taker_trade(&mut eng, &mut taker, o.fixture_id, o.timestamp_ms, &labels.read().unwrap());
                     }
                     Some(Event::Score(s)) => {
                         let mut eng = engine.write().unwrap();
                         eng.on_score(&s);
-                        maybe_taker_trade(&mut eng, &mut taker, s.fixture_id, s.timestamp_ms, &labels);
+                        maybe_taker_trade(&mut eng, &mut taker, s.fixture_id, s.timestamp_ms, &labels.read().unwrap());
                     }
                     None => { tracing::warn!("event channel closed"); break; }
                 }
             }
             _ = ticker.tick() => {
                 let eng = engine.read().unwrap();
-                print_dashboard(&eng, &labels);
+                print_dashboard(&eng, &labels.read().unwrap());
             }
             _ = tokio::signal::ctrl_c() => {
                 tracing::info!("Shutting down.");
@@ -306,13 +345,49 @@ async fn run_record(dir: &str, cfg: Config) -> anyhow::Result<()> {
     let jwt = cfg.txline.jwt.clone();
     let token = cfg.txline.api_token.clone();
 
-    let labels = fetch_fixture_labels(&cfg.txline).await;
+    let labels: api::SharedLabels =
+        Arc::new(RwLock::new(fetch_fixture_labels(&cfg.txline).await));
 
-    // FixtureId → open file, created lazily on first event
-    type FileMap = Arc<Mutex<HashMap<i64, std::fs::File>>>;
+    // FixtureId → (label the file was created under, open file). The label
+    // is kept so a later refresh can spot files created under a placeholder
+    // name and retire them once the real team names are known.
+    type FileMap = Arc<Mutex<HashMap<i64, (String, std::fs::File)>>>;
     let files: FileMap = Arc::new(Mutex::new(HashMap::new()));
-    let labels = Arc::new(labels);
     let dir = dir.to_string();
+
+    // New fixtures appear in the SSE feeds before the snapshot knows their
+    // team names, so their file opens as `<id>_fixture_<id>.ndjson`. Keep
+    // re-resolving; once a placeholder fixture gets a real name, drop its
+    // open handle so the next event starts a properly named file (both
+    // files stay valid — `--tail` merges them by FixtureId).
+    {
+        let labels = labels.clone();
+        let files = files.clone();
+        let txline_cfg = cfg.txline.clone();
+        tokio::spawn(async move {
+            let mut ticker =
+                tokio::time::interval(std::time::Duration::from_secs(LABEL_REFRESH_SECS));
+            ticker.tick().await; // first tick is immediate; startup already fetched
+            loop {
+                ticker.tick().await;
+                let fresh = fetch_fixture_labels(&txline_cfg).await;
+                if fresh.is_empty() { continue; }
+                labels.write().unwrap().extend(fresh);
+                let labels = labels.read().unwrap();
+                files.lock().unwrap().retain(|fid, (created_as, _)| {
+                    let resolved = *created_as == format!("fixture_{fid}")
+                        && labels.get(fid).is_some_and(|l| l != created_as);
+                    if resolved {
+                        tracing::info!(
+                            "Fixture {fid} resolved to {} — retiring placeholder file",
+                            labels[fid]
+                        );
+                    }
+                    !resolved
+                });
+            }
+        });
+    }
 
     // Closure: write one raw SSE event to the right per-fixture file
     let write_event = {
@@ -333,16 +408,17 @@ async fn run_record(dir: &str, cfg: Config) -> anyhow::Result<()> {
             let line = format!("{{\"stream\":\"{stream}\",\"ts\":{ts},\"data\":{data}}}\n");
 
             let mut map = files.lock().unwrap();
-            let file = map.entry(fid).or_insert_with(|| {
-                let label = labels.get(&fid)
+            let (_, file) = map.entry(fid).or_insert_with(|| {
+                let label = labels.read().unwrap().get(&fid)
                     .cloned()
                     .unwrap_or_else(|| format!("fixture_{fid}"));
                 let path = format!("{dir}/{fid}_{label}.ndjson");
                 tracing::info!("Opening {path}");
-                std::fs::OpenOptions::new()
+                let file = std::fs::OpenOptions::new()
                     .create(true).append(true)
                     .open(&path)
-                    .expect("failed to open recording file")
+                    .expect("failed to open recording file");
+                (label, file)
             });
             let _ = file.write_all(line.as_bytes());
         })
@@ -467,7 +543,11 @@ async fn run_replay(path: &str, speed: f64, cfg: Config) -> anyhow::Result<()> {
 
     let engine = Arc::new(RwLock::new(engine::Engine::new(cfg.quoting.clone(), cfg.risk.clone())));
     let mut taker = taker::Taker::new(cfg.taker.clone());
-    let labels: Arc<HashMap<i64, String>> = Arc::new(HashMap::new());
+    // The recording's own filename carries the team names the recorder
+    // resolved when the match was live — the demo must not say "fixture_123".
+    let labels: api::SharedLabels = Arc::new(RwLock::new(
+        label_from_recording_path(std::path::Path::new(path)).into_iter().collect()
+    ));
 
     {
         let state = api::AppState { engine: engine.clone(), labels: labels.clone() };
@@ -482,19 +562,19 @@ async fn run_replay(path: &str, speed: f64, cfg: Config) -> anyhow::Result<()> {
         n += 1;
         {
             let mut eng = engine.write().unwrap();
-            process_ndjson_event(&stream, data, &mut eng, &mut taker, &labels);
+            process_ndjson_event(&stream, data, &mut eng, &mut taker, &labels.read().unwrap());
         }
         since_print += 1;
         if since_print >= 20 {
             let eng = engine.read().unwrap();
-            print_dashboard(&eng, &labels);
+            print_dashboard(&eng, &labels.read().unwrap());
             since_print = 0;
         }
     }).await?;
 
     {
         let eng = engine.read().unwrap();
-        print_dashboard(&eng, &labels);
+        print_dashboard(&eng, &labels.read().unwrap());
     }
     tracing::info!("Done — {n} events replayed. API still serving on port {} — Ctrl-C to exit.", cfg.web.port);
     tokio::signal::ctrl_c().await?;
@@ -594,9 +674,10 @@ async fn run_tail(dir: &str, cfg: Config) -> anyhow::Result<()> {
     // have already dropped out of it. The recorder encoded whatever name it
     // resolved at *file creation time* right into the filename, so fall back
     // to that for anything the live snapshot no longer knows about.
-    let mut labels = labels_from_recordings_dir(dir);
-    labels.extend(fetch_fixture_labels(&cfg.txline).await);
-    let labels = Arc::new(labels);
+    let mut initial = labels_from_recordings_dir(dir);
+    initial.extend(fetch_fixture_labels(&cfg.txline).await);
+    let labels: api::SharedLabels = Arc::new(RwLock::new(initial));
+    spawn_label_refresh(labels.clone(), cfg.txline.clone(), Some(dir.to_string()));
     let engine = Arc::new(RwLock::new(engine::Engine::new(cfg.quoting.clone(), cfg.risk.clone())));
     let mut taker = taker::Taker::new(cfg.taker.clone());
 
@@ -628,7 +709,7 @@ async fn run_tail(dir: &str, cfg: Config) -> anyhow::Result<()> {
     loop {
         tokio::select! {
             _ = poll_ticker.tick() => {
-                if let Err(e) = tail_new_lines(dir, &mut offsets, &engine, &mut taker, &labels) {
+                if let Err(e) = tail_new_lines(dir, &mut offsets, &engine, &mut taker, &labels.read().unwrap()) {
                     tracing::warn!("tail scan error: {e}");
                 }
                 ticks_since_save += 1;
@@ -640,7 +721,7 @@ async fn run_tail(dir: &str, cfg: Config) -> anyhow::Result<()> {
             }
             _ = dashboard_ticker.tick() => {
                 let eng = engine.read().unwrap();
-                print_dashboard(&eng, &labels);
+                print_dashboard(&eng, &labels.read().unwrap());
             }
             _ = tokio::signal::ctrl_c() => {
                 tracing::info!("Shutting down.");
@@ -721,8 +802,26 @@ mod tests {
         let labels = labels_from_recordings_dir(dir);
 
         assert_eq!(labels.get(&18172280), Some(&"Netherlands_vs_Morocco".to_string()));
-        assert_eq!(labels.get(&18185036), Some(&"fixture_18185036".to_string()));
-        assert_eq!(labels.len(), 2, "non-numeric-id filenames must be skipped, not panic");
+        assert_eq!(labels.get(&18185036), None,
+            "placeholder fixture_<id> filenames carry no name — must be skipped");
+        assert_eq!(labels.len(), 1, "non-numeric-id filenames must be skipped, not panic");
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn test_placeholder_filename_never_shadows_real_name() {
+        // The recorder writes <id>_fixture_<id>.ndjson when the snapshot
+        // didn't know the fixture yet, then a properly named file once it
+        // does. Both exist for the same id; the real name must always win
+        // regardless of read_dir order.
+        let dir = "/tmp/test_placeholder_never_shadows";
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(format!("{dir}/18192996_fixture_18192996.ndjson"), "").unwrap();
+        std::fs::write(format!("{dir}/18192996_Mexico_vs_England.ndjson"), "").unwrap();
+
+        let labels = labels_from_recordings_dir(dir);
+        assert_eq!(labels.get(&18192996), Some(&"Mexico_vs_England".to_string()));
 
         std::fs::remove_dir_all(dir).unwrap();
     }
