@@ -269,6 +269,8 @@ struct DashboardFixtureDto {
     /// No new event for `STALE_THRESHOLD_SECS` — most likely the match
     /// ended and its recording stopped growing.
     stale: bool,
+    /// TxLINE sent `game_finalised` — result official, book settled.
+    finished: bool,
     quote: Option<QuoteDto>,
     max_loss_usdc: f64,
     /// Mark-to-market P&L at the current fair value.
@@ -346,6 +348,7 @@ async fn dashboard_data(State(state): State<AppState>) -> Json<DashboardDto> {
             phase: format!("{:?}", match_state.phase),
             in_running: engine.is_in_running(fid),
             stale: engine.seconds_since_last_update(fid).unwrap_or(0) > STALE_THRESHOLD_SECS,
+            finished: engine.is_finished(fid),
             quote: engine.quote(fid).map(QuoteDto::from),
             max_loss_usdc: book.map(|b| b.max_loss()).unwrap_or(0.0),
             unrealized_pnl_usdc,

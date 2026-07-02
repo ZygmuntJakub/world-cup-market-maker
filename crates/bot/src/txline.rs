@@ -70,6 +70,13 @@ pub struct RawScoreEvent {
     pub status_id: Option<u8>,
     #[serde(rename = "Data", default)]
     pub data: serde_json::Value,
+    /// Per-period score breakdown; only reliably present on
+    /// `game_finalised`. `PE` holds penalty-shootout goals, which the
+    /// cumulative `Stats` goal counters exclude.
+    #[serde(rename = "Score", default)]
+    pub score: serde_json::Value,
+    #[serde(rename = "Participant1IsHome")]
+    pub participant1_is_home: Option<bool>,
 }
 
 // ── Domain types ──────────────────────────────────────────────────────────────
@@ -116,6 +123,9 @@ pub enum ScoreAction {
     RedCard,
     Kickoff,
     Substitution,
+    /// Final whistle of the whole tie — the result is official and the
+    /// fixture's book can be settled.
+    GameFinalised,
     Other(String),
 }
 
@@ -128,6 +138,9 @@ pub struct ScoreUpdate {
     pub action: ScoreAction,
     pub match_state: MatchState,
     pub timestamp_ms: u64,
+    /// (home, away) penalty-shootout goals, when the event carries them —
+    /// the settlement tiebreak for a tie still level after extra time.
+    pub shootout_goals: Option<(u8, u8)>,
 }
 
 impl ScoreUpdate {
@@ -138,11 +151,29 @@ impl ScoreUpdate {
                 let scored = raw.data["Outcome"].as_str() == Some("Scored");
                 ScoreAction::PenaltyOutcome { scored }
             }
-            "yellow_card"  => ScoreAction::YellowCard,
-            "red_card"     => ScoreAction::RedCard,
-            "kickoff"      => ScoreAction::Kickoff,
-            "substitution" => ScoreAction::Substitution,
-            other          => ScoreAction::Other(other.to_string()),
+            "yellow_card"    => ScoreAction::YellowCard,
+            "red_card"       => ScoreAction::RedCard,
+            "kickoff"        => ScoreAction::Kickoff,
+            "substitution"   => ScoreAction::Substitution,
+            "game_finalised" => ScoreAction::GameFinalised,
+            other            => ScoreAction::Other(other.to_string()),
+        };
+
+        // Penalty-shootout goals live only in the per-period Score
+        // breakdown (`PE`), never in the cumulative Stats counters.
+        let pe_goals = |participant: &str| {
+            raw.score[participant]["PE"]["Goals"].as_u64().map(|g| g as u8)
+        };
+        let shootout_goals = match (pe_goals("Participant1"), pe_goals("Participant2")) {
+            (None, None) => None,
+            (p1, p2) => {
+                let (p1, p2) = (p1.unwrap_or(0), p2.unwrap_or(0));
+                if raw.participant1_is_home.unwrap_or(true) {
+                    Some((p1, p2))
+                } else {
+                    Some((p2, p1))
+                }
+            }
         };
 
         let clock_seconds = raw.clock.as_ref().map_or(0, |c| c.seconds);
@@ -162,6 +193,7 @@ impl ScoreUpdate {
             action,
             match_state: MatchState { home_goals, away_goals, clock_seconds, phase },
             timestamp_ms: raw.ts,
+            shootout_goals,
         }
     }
 }

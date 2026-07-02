@@ -44,6 +44,8 @@ export interface DashboardFixture {
   in_running: boolean
   /// No new event in a while — most likely the match ended.
   stale: boolean
+  /// TxLINE sent game_finalised — result official, book settled.
+  finished: boolean
   quote: Quote | null
   max_loss_usdc: number
   /// Mark-to-market P&L at the current fair value.

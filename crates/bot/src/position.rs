@@ -6,6 +6,15 @@ use crate::{config::RiskConfig, model::FairValue};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Leg { Home, Draw, Away, Over25, Under25 }
 
+/// Final resolution of a fixture across both quoted markets: exactly one
+/// 1X2 leg wins and exactly one of Over/Under 2.5 wins.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Outcome {
+    /// The winning 1X2 leg (`Home`, `Draw`, or `Away`).
+    pub result: Leg,
+    pub over25: bool,
+}
+
 /// Direction of a fill from our perspective as market maker.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Direction {
@@ -73,8 +82,11 @@ impl LegBook {
     }
 
     /// Settle this leg. `won` = true if this outcome actually happened.
+    /// Returns the newly realized P&L — 0.0 on repeat calls, so callers can
+    /// accumulate the return value without double-counting a duplicate
+    /// `game_finalised` event.
     pub fn settle(&mut self, won: bool) -> f64 {
-        if self.settled { return self.realized_pnl; }
+        if self.settled { return 0.0; }
         self.settled = true;
         self.realized_pnl = if won {
             // Long: gain stake × (odds − 1) = stake × (1/avg_prob − 1)
@@ -89,9 +101,11 @@ impl LegBook {
         self.realized_pnl
     }
 
-    /// Hypothetical P&L if this leg wins or loses right now.
+    /// Hypothetical P&L if this leg wins or loses right now. A settled leg
+    /// has no remaining risk — its outcome is already realized — so it
+    /// contributes nothing to worst-case exposure.
     pub fn pnl_if(&self, won: bool) -> f64 {
-        if self.volume == 0.0 || self.avg_prob == 0.0 { return 0.0; }
+        if self.settled || self.volume == 0.0 || self.avg_prob == 0.0 { return 0.0; }
         if won {
             self.net_stake * (1.0 / self.avg_prob - 1.0)
         } else {
@@ -137,27 +151,30 @@ impl FixtureBook {
         self.leg_mut(leg).apply(direction, probability, stake);
     }
 
-    /// P&L of this fixture if `winning_leg` is the outcome.
-    pub fn pnl_if_outcome(&self, winning: Leg) -> f64 {
+    /// P&L of this fixture if the match resolves to `outcome`. The two
+    /// markets are independent but not free: exactly one of 1X2 wins AND
+    /// exactly one of Over/Under wins in every real resolution.
+    pub fn pnl_if_outcome(&self, outcome: Outcome) -> f64 {
         use Leg::*;
-        // 1X2 and O/U are independent markets: settle each separately.
-        let result_pnl = [Home, Draw, Away].iter()
-            .map(|&l| self.leg(l).pnl_if(l == winning))
-            .sum::<f64>();
-        let ou_pnl = [Over25, Under25].iter()
-            .map(|&l| self.leg(l).pnl_if(l == winning))
-            .sum::<f64>();
-        result_pnl + ou_pnl
+        [Home, Draw, Away].iter()
+            .map(|&l| self.leg(l).pnl_if(l == outcome.result))
+            .sum::<f64>()
+            + self.over25.pnl_if(outcome.over25)
+            + self.under25.pnl_if(!outcome.over25)
     }
 
-    /// Worst-case loss across all possible single-outcome resolutions.
+    /// Worst-case loss across the six real resolutions (3 results × 2 goal
+    /// totals) — not per-leg, which would impossibly count Over2.5 and
+    /// Under2.5 as both losing and overstate the risk of a hedged book.
     pub fn max_loss(&self) -> f64 {
         use Leg::*;
-        [Home, Draw, Away, Over25, Under25].iter()
-            .map(|&l| self.pnl_if_outcome(l))
-            .fold(f64::INFINITY, f64::min)
-            .min(0.0)
-            .abs()
+        let mut worst = 0.0f64;
+        for result in [Home, Draw, Away] {
+            for over25 in [false, true] {
+                worst = worst.min(self.pnl_if_outcome(Outcome { result, over25 }));
+            }
+        }
+        worst.abs()
     }
 
     /// Unrealized P&L at current fair value.
@@ -169,12 +186,14 @@ impl FixtureBook {
             + self.under25.unrealized_pnl(fv.under_25)
     }
 
-    /// Settle all legs given the winning outcome.
-    pub fn settle(&mut self, winning: Leg) -> f64 {
+    /// Settle all five legs against the final outcome.
+    pub fn settle(&mut self, outcome: Outcome) -> f64 {
         use Leg::*;
-        [Home, Draw, Away, Over25, Under25].iter()
-            .map(|&l| self.leg_mut(l).settle(l == winning))
-            .sum()
+        [Home, Draw, Away].iter()
+            .map(|&l| self.leg_mut(l).settle(l == outcome.result))
+            .sum::<f64>()
+            + self.over25.settle(outcome.over25)
+            + self.under25.settle(!outcome.over25)
     }
 }
 
@@ -215,10 +234,11 @@ impl PositionManager {
         pct > cfg.max_exposure_pct
     }
 
-    pub fn settle_fixture(&mut self, fixture_id: i64, winning_leg: Leg) -> f64 {
+    pub fn settle_fixture(&mut self, fixture_id: i64, outcome: Outcome) -> f64 {
         if let Some(book) = self.books.get_mut(&fixture_id) {
-            let pnl = book.settle(winning_leg);
+            let pnl = book.settle(outcome);
             self.realized_pnl += pnl;
+            self.capital_usdc += pnl;
             pnl
         } else {
             0.0
@@ -346,9 +366,9 @@ mod tests {
         let pnl = book.settle(true);
         assert!((pnl - 100.0).abs() < 1e-9, "settled win pnl={pnl}");
         assert!(book.settled);
-        // Second settle is idempotent
-        let pnl2 = book.settle(true);
-        assert_eq!(pnl, pnl2);
+        // Second settle realizes nothing new
+        assert_eq!(book.settle(true), 0.0);
+        assert!((book.realized_pnl - 100.0).abs() < 1e-9);
     }
 
     #[test]
@@ -368,9 +388,9 @@ mod tests {
         book.apply(Leg::Draw, Direction::Long,  0.30, 30.0);
         book.apply(Leg::Away, Direction::Long,  0.10, 10.0);
         // Perfectly matched book: win/loss is equal regardless of outcome
-        let pnl_h = book.pnl_if_outcome(Leg::Home);
-        let pnl_d = book.pnl_if_outcome(Leg::Draw);
-        let pnl_a = book.pnl_if_outcome(Leg::Away);
+        let pnl_h = book.pnl_if_outcome(Outcome { result: Leg::Home, over25: false });
+        let pnl_d = book.pnl_if_outcome(Outcome { result: Leg::Draw, over25: false });
+        let pnl_a = book.pnl_if_outcome(Outcome { result: Leg::Away, over25: false });
         // Each outcome: winner gains (1/p - 1)*stake, losers lose their stake
         // home wins: +60*(1/0.6-1) - 30 - 10 = +40 - 40 = 0
         assert!((pnl_h).abs() < 1e-6, "pnl_if_home={pnl_h}");
@@ -405,9 +425,43 @@ mod tests {
     fn test_settle_and_realized_pnl() {
         let mut pm = PositionManager::new(1000.0);
         pm.apply_fill(&test_fill(Leg::Home, Direction::Long, 0.50, 100.0));
-        let pnl = pm.settle_fixture(1, Leg::Home);
+        let pnl = pm.settle_fixture(1, Outcome { result: Leg::Home, over25: true });
         assert!((pnl - 100.0).abs() < 1e-9, "realized={pnl}");
         assert!((pm.realized_pnl - 100.0).abs() < 1e-9);
+        assert!((pm.capital_usdc - 1100.0).abs() < 1e-9, "wins credit capital");
+    }
+
+    #[test]
+    fn test_settle_both_markets_independently() {
+        // Long Home and long Over2.5; a 2-1 home win resolves BOTH as won —
+        // Over2.5 must not be settled as a loser just because Home "won".
+        let mut pm = PositionManager::new(1000.0);
+        pm.apply_fill(&test_fill(Leg::Home,   Direction::Long, 0.50, 100.0));
+        pm.apply_fill(&test_fill(Leg::Over25, Direction::Long, 0.50, 50.0));
+        let pnl = pm.settle_fixture(1, Outcome { result: Leg::Home, over25: true });
+        assert!((pnl - 150.0).abs() < 1e-9, "realized={pnl}");
+    }
+
+    #[test]
+    fn test_settled_book_frees_exposure() {
+        // Once a fixture settles, its stakes are realized — the risk gate
+        // must stop counting them or finished matches choke new quoting.
+        let mut pm = PositionManager::new(1000.0);
+        pm.apply_fill(&test_fill(Leg::Home, Direction::Long, 0.50, 100.0));
+        assert!((pm.exposure_pct() - 0.10).abs() < 1e-9);
+        pm.settle_fixture(1, Outcome { result: Leg::Away, over25: false });
+        assert!(pm.exposure_pct() < 1e-9, "exposure={}", pm.exposure_pct());
+    }
+
+    #[test]
+    fn test_max_loss_hedged_over_under_is_zero() {
+        // Long Over2.5 and long Under2.5 with equal stakes at even odds:
+        // exactly one of them wins in every real resolution, so the book is
+        // flat — max_loss must not pretend both can lose at once.
+        let mut book = FixtureBook { fixture_id: 1, ..Default::default() };
+        book.apply(Leg::Over25,  Direction::Long, 0.50, 100.0);
+        book.apply(Leg::Under25, Direction::Long, 0.50, 100.0);
+        assert!(book.max_loss() < 1e-9, "max_loss={}", book.max_loss());
     }
 
     #[test]

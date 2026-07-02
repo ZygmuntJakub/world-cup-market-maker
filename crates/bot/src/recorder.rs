@@ -59,11 +59,12 @@ pub async fn replay(
         let ts = obj["ts"].as_u64().unwrap_or(0);
         let data = obj["data"].clone();
 
-        // Replay with proportional delays
+        // Replay with proportional delays. `ts` is already in milliseconds,
+        // so the real gap divided by speed is the delay — no unit conversion.
         if speed > 0.0 {
             if let Some(prev) = prev_ts {
                 if ts > prev {
-                    let real_delay_ms = ((ts - prev) as f64 * 1000.0 / speed) as u64;
+                    let real_delay_ms = ((ts - prev) as f64 / speed) as u64;
                     // Cap at 5s max delay so replay doesn't take forever between events
                     let capped = real_delay_ms.min(5_000);
                     tokio::time::sleep(std::time::Duration::from_millis(capped)).await;

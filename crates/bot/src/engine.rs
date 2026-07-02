@@ -13,7 +13,7 @@ use std::time::Instant;
 
 use crate::config::{QuotingConfig, RiskConfig};
 use crate::model::{self, DangerMeter, FairValue, MatchState};
-use crate::position::{Fill, FixtureBook, PositionManager};
+use crate::position::{Fill, FixtureBook, Leg, Outcome, PositionManager};
 use crate::quoting::{self, MarketQuote, QuoteContext};
 use crate::txline::{OddsSnapshot, ScoreAction, ScoreUpdate};
 
@@ -31,6 +31,9 @@ struct FixtureState {
     /// to detect fixtures whose match has ended (the recording stops
     /// growing) even though the engine gets no explicit "match over" signal.
     last_seen_wallclock: Instant,
+    /// True once TxLINE sent `game_finalised` — the result is official and
+    /// the book is settled.
+    finished: bool,
     fair: Option<FairValue>,
     quote: Option<MarketQuote>,
 }
@@ -45,6 +48,7 @@ impl Default for FixtureState {
             last_goal_ms: 0,
             last_event_ms: 0,
             last_seen_wallclock: Instant::now(),
+            finished: false,
             fair: None,
             quote: None,
         }
@@ -97,6 +101,18 @@ impl Engine {
         }
         fx.last_event_ms = ts;
         fx.last_seen_wallclock = Instant::now();
+
+        if matches!(update.action, ScoreAction::GameFinalised) {
+            fx.in_running = false; // the result is official — stop quoting
+            fx.finished = true;
+            let outcome = final_outcome(&fx.match_state, update.shootout_goals);
+            let pnl = self.positions.settle_fixture(fid, outcome);
+            tracing::info!(
+                "Fixture {fid} finalised {}-{} — settled {:?} for {pnl:+.2} USDC realized",
+                update.home_goals, update.away_goals, outcome.result
+            );
+        }
+
         self.recompute(fid);
     }
 
@@ -148,6 +164,12 @@ impl Engine {
     /// penalties vs no odds seen yet).
     pub fn is_in_running(&self, fixture_id: i64) -> bool {
         self.fixtures.get(&fixture_id).map(|fx| fx.in_running).unwrap_or(false)
+    }
+
+    /// True once this fixture's `game_finalised` event was seen and its
+    /// book settled.
+    pub fn is_finished(&self, fixture_id: i64) -> bool {
+        self.fixtures.get(&fixture_id).map(|fx| fx.finished).unwrap_or(false)
     }
 
     /// Real wall-clock seconds since this fixture's last event — `None` if
@@ -216,6 +238,27 @@ impl Engine {
     }
 }
 
+/// The official resolution of a finished tie. Goals decide 1X2; a tie still
+/// level after extra time falls to the penalty shootout when the final event
+/// carries one, and only a genuinely drawn match (group stage) settles as
+/// Draw. Over/Under 2.5 counts the cumulative goals, which exclude the
+/// shootout by construction.
+fn final_outcome(state: &MatchState, shootout_goals: Option<(u8, u8)>) -> Outcome {
+    let (h, a) = (state.home_goals, state.away_goals);
+    let result = if h > a {
+        Leg::Home
+    } else if a > h {
+        Leg::Away
+    } else {
+        match shootout_goals {
+            Some((ph, pa)) if ph > pa => Leg::Home,
+            Some((ph, pa)) if pa > ph => Leg::Away,
+            _ => Leg::Draw,
+        }
+    };
+    Outcome { result, over25: h as u32 + a as u32 >= 3 }
+}
+
 /// Maps a TxLINE score action to the danger-meter's weighted action key.
 /// Only `Other` actions carry weight (e.g. "shot", "corner"); the named
 /// variants (goal, cards, kickoff, substitution) are unweighted in
@@ -282,7 +325,46 @@ mod tests {
                 phase: MatchPhase::Regular,
             },
             timestamp_ms: ts,
+            shootout_goals: None,
         }
+    }
+
+    #[test]
+    fn test_game_finalised_settles_book_and_stops_quoting() {
+        use crate::position::Direction;
+        let mut engine = Engine::new(test_quoting_cfg(), test_risk_cfg());
+        engine.on_odds(&odds(1, 1000));
+        assert!(engine.try_apply_fill(&Fill {
+            fixture_id: 1, leg: Leg::Home, direction: Direction::Long,
+            probability: 0.50, stake: 50.0, timestamp_ms: 1000,
+        }));
+
+        // 1-0 to the home side, then the final whistle.
+        let mut fin = score(1, 2000, ScoreAction::GameFinalised, 5700);
+        fin.match_state.home_goals = 1;
+        fin.home_goals = 1;
+        engine.on_score(&fin);
+
+        // Long 50 @ 0.50 on Home, home won: realized = 50 × (1/0.5 − 1) = +50.
+        assert!((engine.positions().realized_pnl - 50.0).abs() < 1e-9,
+            "realized={}", engine.positions().realized_pnl);
+        assert!(!engine.is_in_running(1), "finished fixture must stop quoting");
+
+        // A duplicate finalisation event must not settle twice.
+        engine.on_score(&fin);
+        assert!((engine.positions().realized_pnl - 50.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn test_final_outcome_resolution() {
+        let state = |h, a| MatchState { home_goals: h, away_goals: a, clock_seconds: 5700, phase: MatchPhase::Regular };
+        assert_eq!(final_outcome(&state(2, 1), None).result, Leg::Home);
+        assert!(final_outcome(&state(2, 1), None).over25);
+        assert_eq!(final_outcome(&state(0, 0), None).result, Leg::Draw);
+        assert!(!final_outcome(&state(0, 0), None).over25);
+        // Level after 120' — shootout decides the winner, not a Draw.
+        assert_eq!(final_outcome(&state(1, 1), Some((2, 3))).result, Leg::Away);
+        assert_eq!(final_outcome(&state(1, 1), Some((4, 2))).result, Leg::Home);
     }
 
     #[test]
