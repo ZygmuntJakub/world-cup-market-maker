@@ -19,9 +19,13 @@ Point at: several concurrent fixtures, bid/ask on all five legs, the portfolio b
 
 ## 0:35–1:20 — Live, since the group stage (still on VPS dashboard)
 
-> "It's been running unattended on this server since the group stage — it has priced every World Cup match so far, live off TxLINE's SSE odds and scores streams. Each card is one fixture: our model's fair value, our bid and ask, the spread it's charging, and worst-case exposure."
+> "It's been running unattended on this server since the group stage — it has priced every World Cup match so far, live off TxLINE's SSE odds and scores streams. This is its track record: capital over every settled match."
 
-Point at: a finished match with realized P&L, minute/score/phase on cards, exposure %.
+Point at the **equity curve**, then scroll to the **settled-matches table**:
+
+> "And you don't have to trust these numbers. Every green check means the final score was verified against the Merkle root TxODDS anchors on Solana — the bot fetches a proof and runs the deployed oracle program as a read-only simulation. No wallet, no fees. Our P&L is cryptographically auditable by anyone with an RPC endpoint."
+
+Hover a card's "✓ score verified on Solana · slot N" badge.
 
 ## 1:20–3:40 — Replay a knockout thriller (the core segment)
 
@@ -36,6 +40,7 @@ Narrate as it plays (watch for these beats):
 - **Taker fills:** "A simulated counterparty hits our quotes — every fill goes through a pre-trade risk gate that rejects trades that would push worst-case portfolio loss past the cap."
 - **Extra time / penalties:** "Level after 120 minutes — the model switches regimes: penalties price off an empirical home edge, over/under settles from the actual score."
 - **Final whistle:** "Match finalised — the book settles at the official result, including the shootout, and realized P&L lands in the portfolio."
+- **~10s later:** "And there's the audit: the green badge — this settlement was just verified against the on-chain Merkle root, at that Solana slot."
 
 ## 3:40–4:30 — How TxLINE powers it (README architecture diagram or code)
 
