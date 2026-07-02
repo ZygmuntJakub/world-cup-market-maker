@@ -40,7 +40,7 @@ reproducible.
 ```bash
 cp config.toml.example config.toml
 # fill in [txline] jwt / api_token — see "Getting TxLINE credentials" below
-cargo test                                    # 53 tests
+cargo test                                    # 74 tests
 cargo run -p bot -- --run                     # live: SSE → quotes → API on :3000
 ```
 
@@ -125,8 +125,14 @@ to a bot running on `:3000` — no CORS setup needed, just run the bot and
   consensus odds by more than a threshold.
 - **Risk:** each fill is checked against `RiskConfig.max_exposure_pct`
   before being accepted — `Engine::try_apply_fill` computes the hypothetical
-  worst-case loss across all fixtures and rejects the trade if it would
-  breach the limit, rather than accepting unlimited inventory.
+  worst-case loss across all fixtures (over the six real resolutions:
+  3 results × 2 goal totals) and rejects the trade if it would breach the
+  limit, rather than accepting unlimited inventory.
+- **Settlement:** TxLINE's `game_finalised` event settles the fixture's
+  book — 1X2 at the final score (penalty shootouts resolved from the
+  `Score.PE` breakdown), O/U 2.5 from total goals. Realized P&L accrues to
+  trading capital and settled books stop counting toward exposure, freeing
+  risk capacity for matches still in play.
 
 ## Config (`config.toml`)
 
@@ -162,8 +168,8 @@ scripts/
 ## Testing
 
 ```bash
-cargo test        # 53 tests: Poisson math, quoting multipliers, position
-                   # P&L/risk gating, engine wiring, API endpoints
+cargo test        # 74 tests: Poisson math, quoting multipliers, position
+                   # P&L/risk gating/settlement, engine wiring, API endpoints
 ```
 
 ## TxLINE endpoints used
