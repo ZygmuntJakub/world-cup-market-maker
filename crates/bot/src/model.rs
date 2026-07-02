@@ -139,15 +139,21 @@ fn compute_probs(lh: f64, la: f64, state: &MatchState) -> (f64, f64, f64, f64) {
 
 // ── Lambda estimation ─────────────────────────────────────────────────────────
 
-/// Grid search over λ_h, λ_a ∈ [0.1, 4.0] with step 0.05.
-/// Uses a neutral 0-0 state so the grid reflects full-match base rates.
-pub fn estimate_lambdas(odds: &MarketOdds) -> (f64, f64) {
+/// Grid search over base rates λ_h, λ_a ∈ [0.1, 4.0] with step 0.05, fitted
+/// *through the current match state*: each candidate is time/score-adjusted
+/// exactly as `fair_value` will adjust it, and the resulting probabilities
+/// are compared to the market's implied (de-vigged) 1X2.
+///
+/// This matters in-play: live consensus odds already price in elapsed time
+/// and the current score. Fitting them against a neutral 0-0 full-match
+/// state (as if pre-match) double-counts time decay and leaks the score
+/// into λ — producing wildly overconfident fair values late in matches.
+pub fn estimate_lambdas(odds: &MarketOdds, state: &MatchState) -> (f64, f64) {
     let inv_sum = 1.0 / odds.home + 1.0 / odds.draw + 1.0 / odds.away;
     let imp_h = (1.0 / odds.home) / inv_sum;
     let imp_d = (1.0 / odds.draw) / inv_sum;
     let imp_a = (1.0 / odds.away) / inv_sum;
 
-    let neutral = MatchState::default();
     let mut best_err = f64::MAX;
     let mut best = (1.5_f64, 1.0_f64);
 
@@ -155,7 +161,8 @@ pub fn estimate_lambdas(odds: &MarketOdds) -> (f64, f64) {
     while lh <= 4.0 {
         let mut la = 0.1_f64;
         while la <= 4.0 {
-            let (ph, pd, pa, _) = compute_probs(lh, la, &neutral);
+            let (alh, ala) = adjust_lambdas(lh, la, state);
+            let (ph, pd, pa, _) = compute_probs(alh, ala, state);
             let err = (ph - imp_h).powi(2) + (pd - imp_d).powi(2) + (pa - imp_a).powi(2);
             if err < best_err {
                 best_err = err;
@@ -217,7 +224,7 @@ pub fn fair_value(odds: &MarketOdds, state: &MatchState) -> FairValue {
         };
     }
 
-    let (lh_base, la_base) = estimate_lambdas(odds);
+    let (lh_base, la_base) = estimate_lambdas(odds, state);
     let (lh, la) = adjust_lambdas(lh_base, la_base, state);
     let (p_home, p_draw, p_away, p_over) = compute_probs(lh, la, state);
 
@@ -313,9 +320,30 @@ mod tests {
         let s = MatchState::default();
         let (ph, pd, pa, _) = compute_probs(lh_true, la_true, &s);
         let odds = MarketOdds { home: 1.0 / ph, draw: 1.0 / pd, away: 1.0 / pa };
-        let (lh_est, la_est) = estimate_lambdas(&odds);
+        let (lh_est, la_est) = estimate_lambdas(&odds, &s);
         assert!((lh_est - lh_true).abs() < 0.1, "lh: est={lh_est:.2} true={lh_true:.2}");
         assert!((la_est - la_true).abs() < 0.1, "la: est={la_est:.2} true={la_true:.2}");
+    }
+
+    #[test]
+    fn test_fair_value_calibrates_to_in_play_odds() {
+        // In-play consensus odds already price in elapsed time and current
+        // score. Fitting them as if they were pre-match odds double-counts
+        // time decay and leaks the score into λ — the model then disagrees
+        // wildly with the very market it was fitted to. Fitted through the
+        // live state, fair value must roughly reproduce the market's own
+        // implied (de-vigged) probabilities.
+        let odds = MarketOdds { home: 2.60, draw: 3.10, away: 3.00 }; // ~level match, 41'
+        let state = MatchState { home_goals: 0, away_goals: 0, clock_seconds: 41 * 60, phase: MatchPhase::Regular };
+        let fv = fair_value(&odds, &state);
+
+        let inv = 1.0 / odds.home + 1.0 / odds.draw + 1.0 / odds.away;
+        let imp_h = (1.0 / odds.home) / inv;
+        assert!((fv.home_win - imp_h).abs() < 0.05,
+            "fair home={:.3} vs implied {:.3}", fv.home_win, imp_h);
+        // 0-0 at 41' in a level game: over 2.5 is unlikely but nowhere near
+        // impossible — the old double-decay fit priced it at ~4%.
+        assert!(fv.over_25 > 0.08 && fv.over_25 < 0.45, "O25={:.3}", fv.over_25);
     }
 
     #[test]
