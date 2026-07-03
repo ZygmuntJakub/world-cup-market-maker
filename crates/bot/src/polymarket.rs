@@ -50,7 +50,17 @@ pub struct PolyMarketRef {
     pub away_token: String,
 }
 
-/// One sample of the venue's midpoints, [0,1] probabilities.
+/// Best bid/ask of one leg's book with the sizes resting at them — what a
+/// real fill would actually pay, as opposed to the midpoint.
+#[derive(Debug, Clone, Copy, serde::Serialize)]
+pub struct TopOfBook {
+    pub bid: f64,
+    pub ask: f64,
+    pub bid_size: f64,
+    pub ask_size: f64,
+}
+
+/// One sample of the venue's prices, [0,1] probabilities.
 #[derive(Debug, Clone, Copy)]
 pub struct PolyPrices {
     pub home: f64,
@@ -58,6 +68,9 @@ pub struct PolyPrices {
     pub away: f64,
     /// Wall-clock sample time (ms since epoch).
     pub sampled_at_ms: u64,
+    /// Top of book per leg [home, draw, away] — `None` when a side of the
+    /// book was empty and the mid came from the midpoint endpoint instead.
+    pub tops: [Option<TopOfBook>; 3],
 }
 
 /// Civil date (y, m, d) from ms since epoch — valid 1970..2099.
@@ -165,22 +178,73 @@ async fn fetch_mid(http: &reqwest::Client, clob_url: &str, token: &str) -> Resul
     resp.mid.parse::<f64>().map_err(|e| BotError::Trading(format!("bad mid: {e}")))
 }
 
-/// Current venue midpoints for all three legs.
+#[derive(Deserialize)]
+struct BookResponse {
+    #[serde(default)]
+    bids: Vec<BookLevel>,
+    #[serde(default)]
+    asks: Vec<BookLevel>,
+}
+
+#[derive(Deserialize)]
+struct BookLevel {
+    price: String,
+    size: String,
+}
+
+/// Best level of a side, chosen by price (no ordering assumption): highest
+/// bid, lowest ask.
+fn best_level(levels: &[BookLevel], want_max: bool) -> Option<(f64, f64)> {
+    levels.iter()
+        .filter_map(|l| Some((l.price.parse::<f64>().ok()?, l.size.parse::<f64>().ok()?)))
+        .fold(None, |best: Option<(f64, f64)>, cur| match best {
+            None => Some(cur),
+            Some(b) if (want_max && cur.0 > b.0) || (!want_max && cur.0 < b.0) => Some(cur),
+            keep => keep,
+        })
+}
+
+/// One leg's price: mid derived from the book's best bid/ask (a real fill
+/// pays the ask, not the mid — markout analysis needs both), falling back
+/// to the midpoint endpoint when a side of the book is empty.
+async fn fetch_leg(
+    http: &reqwest::Client,
+    clob_url: &str,
+    token: &str,
+) -> Result<(f64, Option<TopOfBook>), BotError> {
+    let url = format!("{clob_url}/book?token_id={token}");
+    let book: BookResponse = http.get(&url)
+        .send().await.map_err(|e| BotError::Trading(format!("clob book: {e}")))?
+        .json().await.map_err(|e| BotError::Trading(format!("clob book parse: {e}")))?;
+
+    let bid = best_level(&book.bids, true);
+    let ask = best_level(&book.asks, false);
+    match (bid, ask) {
+        (Some((b, bs)), Some((a, asz))) => Ok((
+            (b + a) / 2.0,
+            Some(TopOfBook { bid: b, ask: a, bid_size: bs, ask_size: asz }),
+        )),
+        _ => Ok((fetch_mid(http, clob_url, token).await?, None)),
+    }
+}
+
+/// Current venue prices for all three legs.
 pub async fn fetch_prices(
     http: &reqwest::Client,
     clob_url: &str,
     market: &PolyMarketRef,
 ) -> Result<PolyPrices, BotError> {
-    let (home, draw, away) = tokio::try_join!(
-        fetch_mid(http, clob_url, &market.home_token),
-        fetch_mid(http, clob_url, &market.draw_token),
-        fetch_mid(http, clob_url, &market.away_token),
+    let ((home, top_h), (draw, top_d), (away, top_a)) = tokio::try_join!(
+        fetch_leg(http, clob_url, &market.home_token),
+        fetch_leg(http, clob_url, &market.draw_token),
+        fetch_leg(http, clob_url, &market.away_token),
     )?;
     Ok(PolyPrices {
         home, draw, away,
         sampled_at_ms: std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default().as_millis() as u64,
+        tops: [top_h, top_d, top_a],
     })
 }
 
@@ -200,6 +264,10 @@ pub struct AnalyticsSample {
     pub half_spread: Option<f64>,
     /// Venue midpoints [home, draw, away].
     pub pm: [f64; 3],
+    /// Top of book per leg — real bid/ask with resting sizes. Without it,
+    /// mid-to-mid markout overstates capturable edge (a real fill crosses
+    /// the spread), risking a false GO on the real-money gate.
+    pub pm_top: [Option<TopOfBook>; 3],
 }
 
 /// Appends one sample to `<dir>/pm-samples-<YYYY-MM-DD>.ndjson`.
@@ -259,6 +327,11 @@ mod tests {
             fair: Some([0.5, 0.3, 0.2]),
             half_spread: Some(0.02),
             pm: [0.45, 0.32, 0.23],
+            pm_top: [
+                Some(TopOfBook { bid: 0.44, ask: 0.46, bid_size: 5000.0, ask_size: 7000.0 }),
+                None,
+                Some(TopOfBook { bid: 0.22, ask: 0.24, bid_size: 900.0, ask_size: 1200.0 }),
+            ],
         };
         append_sample(dir, &sample).unwrap();
         append_sample(dir, &sample).unwrap();
@@ -267,7 +340,28 @@ mod tests {
         let parsed: serde_json::Value = serde_json::from_str(content.lines().next().unwrap()).unwrap();
         assert_eq!(parsed["pm"][0], 0.45);
         assert_eq!(parsed["score"][0], 1);
+        assert_eq!(parsed["pm_top"][0]["ask"], 0.46);
+        assert_eq!(parsed["pm_top"][0]["ask_size"], 7000.0);
+        assert!(parsed["pm_top"][1].is_null());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn test_best_level_ignores_ordering() {
+        // No assumption about how the venue sorts levels: best bid is the
+        // highest price, best ask the lowest, whatever the array order.
+        let bids = vec![
+            BookLevel { price: "0.30".into(), size: "100".into() },
+            BookLevel { price: "0.31".into(), size: "57".into() },
+            BookLevel { price: "0.29".into(), size: "200".into() },
+        ];
+        let asks = vec![
+            BookLevel { price: "0.34".into(), size: "44".into() },
+            BookLevel { price: "0.32".into(), size: "122".into() },
+        ];
+        assert_eq!(best_level(&bids, true), Some((0.31, 57.0)));
+        assert_eq!(best_level(&asks, false), Some((0.32, 122.0)));
+        assert_eq!(best_level(&[], true), None);
     }
 
     #[test]

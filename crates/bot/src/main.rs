@@ -322,6 +322,7 @@ fn spawn_polymarket_poller(
                                         .filter(|q| !q.skip)
                                         .map(|q| q.half_spread),
                                     pm: [prices.home, prices.draw, prices.away],
+                                    pm_top: prices.tops,
                                 })
                             };
                             if !cfg.samples_dir.is_empty() {
