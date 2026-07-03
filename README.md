@@ -134,6 +134,14 @@ to a bot running on `:3000` — no CORS setup needed, just run the bot and
   `Score.PE` breakdown), O/U 2.5 from total goals. Realized P&L accrues to
   trading capital and settled books stop counting toward exposure, freeing
   risk capacity for matches still in play.
+- **Cross-venue divergence radar:** each fixture is resolved to its
+  Polymarket match event (their World Cup slugs are deterministic:
+  `fifwc-<fifa3>-<fifa3>-<date>`) and the CLOB midpoints of the three
+  binary markets are polled through the kickoff window — read-only, no
+  wallet. The dashboard shows our TxLINE-calibrated fair value against
+  the venue's live mid per leg; gaps ≥3¢ are flagged. When a goal hits,
+  TxLINE reprices in seconds while the venue lags — that spike is the
+  tradable edge professional data buys, measured on a real market.
 - **On-chain verified settlement:** every settlement is then audited
   against the Merkle root TxODDS anchors on Solana. The bot fetches a
   proof from `/api/scores/stat-validation` and runs the deployed
