@@ -73,6 +73,27 @@ function VerificationBadge({ fixture }: { fixture: DashboardFixture }) {
   )
 }
 
+/// Compact cross-venue signal: biggest gap between our fair value and
+/// Polymarket's live mid. Amber when it's a tradable-size divergence.
+function PolymarketBadge({ fixture }: { fixture: DashboardFixture }) {
+  const pm = fixture.polymarket
+  const q = fixture.quote
+  if (!pm || pm.age_secs > 120 || !q || q.skip) return null
+  const edges: Array<[string, number]> = [
+    ['Home', q.home.fair_prob - pm.home],
+    ['Draw', q.draw.fair_prob - pm.draw],
+    ['Away', q.away.fair_prob - pm.away],
+  ]
+  const [leg, edge] = edges.reduce((a, b) => (Math.abs(b[1]) > Math.abs(a[1]) ? b : a))
+  const big = Math.abs(edge) >= 0.03
+  return (
+    <div className={`mb-2 text-[11px] tabular-nums ${big ? 'text-amber-300' : 'text-neutral-500'}`}>
+      Polymarket Δ {edge >= 0 ? '+' : ''}{(edge * 100).toFixed(1)}¢ {leg}
+      {big && ' — venue mispriced vs TxLINE fair'}
+    </div>
+  )
+}
+
 function skipReason(fixture: DashboardFixture): string {
   if (fixture.finished) return 'full time — result settled'
   if (fixture.stale) return 'match ended — no updates for a while'
@@ -108,6 +129,8 @@ export function FixtureCard({ fixture, onSelect }: { fixture: DashboardFixture; 
           <DangerSparkline samples={fixture.danger_history} />
         </div>
       )}
+
+      <PolymarketBadge fixture={fixture} />
 
       {quote && !quote.skip && !stale ? (
         <>

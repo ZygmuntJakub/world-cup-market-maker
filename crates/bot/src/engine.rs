@@ -38,6 +38,9 @@ struct FixtureState {
     verification: Option<VerificationStatus>,
     /// (event_ts, danger score) samples for the volatility sparkline.
     danger_history: std::collections::VecDeque<(u64, f64)>,
+    /// Latest Polymarket midpoints for this fixture's three legs — the
+    /// live-venue benchmark our fair value is compared against.
+    polymarket: Option<crate::polymarket::PolyPrices>,
     /// Event-time milliseconds this fixture spent in-play / actually quoted —
     /// quote uptime is the market maker's "we don't pull markets" metric.
     inplay_ms: u64,
@@ -129,6 +132,7 @@ impl Default for FixtureState {
             finished: false,
             verification: None,
             danger_history: std::collections::VecDeque::new(),
+            polymarket: None,
             inplay_ms: 0,
             quoting_ms: 0,
             fair: None,
@@ -440,6 +444,18 @@ impl Engine {
     /// Monotone state-change counter — cheap change detection for SSE.
     pub fn revision(&self) -> u64 {
         self.revision
+    }
+
+    /// Records the venue's latest midpoints for a fixture.
+    pub fn set_polymarket(&mut self, fixture_id: i64, prices: crate::polymarket::PolyPrices) {
+        if let Some(fx) = self.fixtures.get_mut(&fixture_id) {
+            fx.polymarket = Some(prices);
+            self.revision += 1;
+        }
+    }
+
+    pub fn polymarket(&self, fixture_id: i64) -> Option<&crate::polymarket::PolyPrices> {
+        self.fixtures.get(&fixture_id).and_then(|fx| fx.polymarket.as_ref())
     }
 
     /// Settled matches in settlement order — the portfolio's equity curve.

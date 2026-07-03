@@ -51,6 +51,57 @@ function Multiplier({ name, value }: { name: string; value: number }) {
   )
 }
 
+/// Our TxLINE-calibrated fair value vs the venue's live midpoints. The gap
+/// is a real, measurable mispricing on a market with real money on it.
+function PolymarketPanel({ fixture }: { fixture: DashboardFixture }) {
+  const pm = fixture.polymarket
+  const q = fixture.quote
+  if (!pm || pm.age_secs > 120) return null
+
+  const rows: Array<[string, number | null, number]> = [
+    ['Home', q && !q.skip ? q.home.fair_prob : null, pm.home],
+    ['Draw', q && !q.skip ? q.draw.fair_prob : null, pm.draw],
+    ['Away', q && !q.skip ? q.away.fair_prob : null, pm.away],
+  ]
+
+  return (
+    <div>
+      <h3 className="mb-1.5 text-[11px] uppercase tracking-wide text-neutral-500">
+        Polymarket · live venue <span className="normal-case text-neutral-600">· {pm.age_secs}s ago</span>
+      </h3>
+      <table className="w-full tabular-nums text-xs">
+        <thead>
+          <tr className="text-neutral-500">
+            <th className="pr-2 text-left font-normal">Leg</th>
+            <th className="px-2 text-right font-normal">Our fair</th>
+            <th className="px-2 text-right font-normal">PM mid</th>
+            <th className="pl-2 text-right font-normal">Edge</th>
+          </tr>
+        </thead>
+        <tbody>
+          {rows.map(([name, fair, mid]) => {
+            const edge = fair !== null ? fair - mid : null
+            const big = edge !== null && Math.abs(edge) >= 0.03
+            return (
+              <tr key={name} className="border-t border-neutral-800/60">
+                <td className="py-1 pr-2 text-left text-neutral-400">{name}</td>
+                <td className="px-2 text-right text-neutral-300">{fair !== null ? fair.toFixed(3) : '—'}</td>
+                <td className="px-2 text-right text-neutral-300">{mid.toFixed(3)}</td>
+                <td className={`pl-2 text-right ${
+                  edge === null ? 'text-neutral-600'
+                    : big ? 'font-semibold text-amber-300' : 'text-neutral-400'
+                }`}>
+                  {edge !== null ? `${edge >= 0 ? '+' : ''}${(edge * 100).toFixed(1)}¢` : '—'}
+                </td>
+              </tr>
+            )
+          })}
+        </tbody>
+      </table>
+    </div>
+  )
+}
+
 function OutcomeMatrix({ tape }: { tape: FixtureTape }) {
   // A settled book has no remaining outcome risk — the matrix is all zeros.
   if (tape.outcome_matrix.length === 0) return null
@@ -160,6 +211,8 @@ export function FixtureDrawer({
               </div>
             </div>
           )}
+
+          <PolymarketPanel fixture={fixture} />
 
           {tape && <OutcomeMatrix tape={tape} />}
 

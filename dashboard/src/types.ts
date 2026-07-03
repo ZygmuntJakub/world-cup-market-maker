@@ -110,6 +110,14 @@ export interface DashboardFixture {
   /// Rolling danger-meter samples (oldest first) — the volatility signal
   /// behind spread widening.
   danger_history: number[]
+  /// Live Polymarket midpoints for the same match — the real-venue
+  /// benchmark our fair value is compared against.
+  polymarket: {
+    home: number
+    draw: number
+    away: number
+    age_secs: number
+  } | null
   quote: Quote | null
   max_loss_usdc: number
   /// Mark-to-market P&L at the current fair value.

@@ -10,6 +10,9 @@ pub struct Config {
     /// Optional — defaults target devnet, matching the TxLINE dev feed.
     #[serde(default)]
     pub solana: SolanaConfig,
+    /// Optional — read-only Polymarket polling, on by default.
+    #[serde(default)]
+    pub polymarket: PolymarketConfig,
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -72,6 +75,36 @@ pub struct SolanaConfig {
     /// but no signature. Default: TxODDS' oracle publisher.
     #[serde(default = "default_solana_fee_payer")]
     pub fee_payer: String,
+}
+
+/// Read-only Polymarket price polling for the cross-venue divergence radar.
+#[derive(Debug, Deserialize, Clone)]
+pub struct PolymarketConfig {
+    #[serde(default = "default_poly_enabled")]
+    pub enabled: bool,
+    #[serde(default = "default_poly_gamma")]
+    pub gamma_url: String,
+    #[serde(default = "default_poly_clob")]
+    pub clob_url: String,
+    /// Midpoint poll cadence for tracked fixtures.
+    #[serde(default = "default_poly_poll_secs")]
+    pub poll_secs: u64,
+}
+
+fn default_poly_enabled() -> bool { true }
+fn default_poly_gamma() -> String { "https://gamma-api.polymarket.com".into() }
+fn default_poly_clob() -> String { "https://clob.polymarket.com".into() }
+fn default_poly_poll_secs() -> u64 { 6 }
+
+impl Default for PolymarketConfig {
+    fn default() -> Self {
+        Self {
+            enabled: default_poly_enabled(),
+            gamma_url: default_poly_gamma(),
+            clob_url: default_poly_clob(),
+            poll_secs: default_poly_poll_secs(),
+        }
+    }
 }
 
 fn default_solana_enabled() -> bool { true }

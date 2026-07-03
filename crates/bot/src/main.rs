@@ -5,6 +5,7 @@ mod error;
 mod model;
 mod position;
 mod quoting;
+mod polymarket;
 mod recorder;
 mod solana;
 mod taker;
@@ -95,33 +96,50 @@ async fn main() -> anyhow::Result<()> {
 
 // ── Fixture labels ────────────────────────────────────────────────────────────
 
-/// Fetches the fixtures snapshot and builds a FixtureId → "Team1_vs_Team2" map
-/// for display purposes. Never fails the caller — returns an empty map on error.
-async fn fetch_fixture_labels(cfg: &config::TxLineConfig) -> HashMap<i64, String> {
+/// Fetches the fixtures snapshot: FixtureId → "Team1_vs_Team2" labels for
+/// display, plus the metadata (home/away names, kickoff time) the
+/// Polymarket resolver needs. Never fails the caller — empty maps on error.
+async fn fetch_fixture_snapshot(
+    cfg: &config::TxLineConfig,
+) -> (HashMap<i64, String>, HashMap<i64, polymarket::FixtureMeta>) {
     let http = reqwest::Client::new();
-    match http.get(format!("{}/api/fixtures/snapshot", cfg.base_url))
+    let resp = match http.get(format!("{}/api/fixtures/snapshot", cfg.base_url))
         .header("Authorization", format!("Bearer {}", cfg.jwt))
         .header("X-Api-Token", &cfg.api_token)
         .send().await
     {
-        Err(e) => { tracing::warn!("fixtures fetch failed: {e}"); HashMap::new() }
-        Ok(resp) => {
-            let text = resp.text().await.unwrap_or_default();
-            match serde_json::from_str::<Vec<serde_json::Value>>(&text) {
-                Err(e) => { tracing::warn!("fixtures parse failed: {e}"); HashMap::new() }
-                Ok(arr) => {
-                    let map: HashMap<i64, String> = arr.iter().filter_map(|f| {
-                        let id = f["FixtureId"].as_i64()?;
-                        let p1 = f["Participant1"].as_str()?.replace(' ', "_");
-                        let p2 = f["Participant2"].as_str()?.replace(' ', "_");
-                        Some((id, format!("{p1}_vs_{p2}")))
-                    }).collect();
-                    tracing::info!("Loaded {} fixture labels", map.len());
-                    map
-                }
-            }
+        Err(e) => { tracing::warn!("fixtures fetch failed: {e}"); return Default::default() }
+        Ok(resp) => resp,
+    };
+    let text = resp.text().await.unwrap_or_default();
+    let arr = match serde_json::from_str::<Vec<serde_json::Value>>(&text) {
+        Err(e) => { tracing::warn!("fixtures parse failed: {e}"); return Default::default() }
+        Ok(arr) => arr,
+    };
+
+    let mut labels = HashMap::new();
+    let mut meta = HashMap::new();
+    for f in &arr {
+        let Some(id) = f["FixtureId"].as_i64() else { continue };
+        let (Some(p1), Some(p2)) = (f["Participant1"].as_str(), f["Participant2"].as_str()) else { continue };
+        labels.insert(id, format!("{}_vs_{}", p1.replace(' ', "_"), p2.replace(' ', "_")));
+        if let Some(start_ms) = f["StartTime"].as_i64() {
+            // Participant1 is usually the home side; trust the flag when present.
+            let p1_home = f["Participant1IsHome"].as_bool().unwrap_or(true);
+            let (home, away) = if p1_home { (p1, p2) } else { (p2, p1) };
+            meta.insert(id, polymarket::FixtureMeta {
+                home: home.to_string(),
+                away: away.to_string(),
+                start_ms,
+            });
         }
     }
+    tracing::info!("Loaded {} fixture labels", labels.len());
+    (labels, meta)
+}
+
+async fn fetch_fixture_labels(cfg: &config::TxLineConfig) -> HashMap<i64, String> {
+    fetch_fixture_snapshot(cfg).await.0
 }
 
 /// Recovers FixtureId → label from `--record`'s own filenames
@@ -155,11 +173,13 @@ const LABEL_REFRESH_SECS: u64 = 300;
 
 /// Periodically re-resolves fixture labels: live snapshot, plus recording
 /// filenames when tailing a `--record` directory. Fresh names win; fixtures
-/// the snapshot has since forgotten keep their existing label.
+/// the snapshot has since forgotten keep their existing label. When a meta
+/// map is given, it's refreshed from the same snapshot call.
 fn spawn_label_refresh(
     labels: api::SharedLabels,
     txline_cfg: config::TxLineConfig,
     recordings_dir: Option<String>,
+    meta: Option<polymarket::SharedFixtureMeta>,
 ) {
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(std::time::Duration::from_secs(LABEL_REFRESH_SECS));
@@ -169,9 +189,102 @@ fn spawn_label_refresh(
             let mut fresh = recordings_dir.as_deref()
                 .map(labels_from_recordings_dir)
                 .unwrap_or_default();
-            fresh.extend(fetch_fixture_labels(&txline_cfg).await);
+            let (snapshot_labels, snapshot_meta) = fetch_fixture_snapshot(&txline_cfg).await;
+            fresh.extend(snapshot_labels);
             if !fresh.is_empty() {
                 labels.write().unwrap().extend(fresh);
+            }
+            if let Some(meta) = &meta {
+                if !snapshot_meta.is_empty() {
+                    meta.write().unwrap().extend(snapshot_meta);
+                }
+            }
+        }
+    });
+}
+
+// ── Polymarket divergence radar ───────────────────────────────────────────────
+
+/// How long before kickoff a fixture becomes worth polling, and how long
+/// after it stops being (covers extra time + penalties).
+const POLY_PRE_WINDOW_MS: i64 = 48 * 3_600_000;
+const POLY_POST_WINDOW_MS: i64 = 5 * 3_600_000;
+/// Re-attempt market resolution for unresolved fixtures this often.
+const POLY_RERESOLVE_SECS: u64 = 600;
+
+/// Polls Polymarket CLOB midpoints for every fixture near or in play and
+/// feeds them to the engine — the live-venue benchmark next to our fair
+/// value. Read-only market data; no wallet, no orders.
+fn spawn_polymarket_poller(
+    engine: Arc<RwLock<engine::Engine>>,
+    meta: polymarket::SharedFixtureMeta,
+    cfg: config::PolymarketConfig,
+) {
+    if !cfg.enabled {
+        tracing::info!("Polymarket polling disabled in config.");
+        return;
+    }
+    tokio::spawn(async move {
+        let http = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(10))
+            .build()
+            .expect("reqwest client");
+        // fixture → Some(resolved market) | None (tried, not found yet)
+        let mut resolved: HashMap<i64, Option<polymarket::PolyMarketRef>> = HashMap::new();
+        let mut last_attempt: HashMap<i64, std::time::Instant> = HashMap::new();
+        let mut ticker = tokio::time::interval(std::time::Duration::from_secs(cfg.poll_secs.max(2)));
+
+        loop {
+            ticker.tick().await;
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default().as_millis() as i64;
+
+            // Fixtures worth polling: known to the engine, not finished,
+            // with snapshot meta, and inside the kickoff window.
+            let candidates: Vec<(i64, polymarket::FixtureMeta)> = {
+                let eng = engine.read().unwrap();
+                let meta = meta.read().unwrap();
+                eng.fixture_ids()
+                    .filter(|fid| !eng.is_finished(**fid))
+                    .filter_map(|fid| meta.get(fid).map(|m| (*fid, m.clone())))
+                    .filter(|(_, m)| {
+                        now_ms > m.start_ms - POLY_PRE_WINDOW_MS
+                            && now_ms < m.start_ms + POLY_POST_WINDOW_MS
+                    })
+                    .collect()
+            };
+
+            for (fid, m) in candidates {
+                if !resolved.contains_key(&fid)
+                    || (resolved[&fid].is_none()
+                        && last_attempt.get(&fid).is_none_or(|t| {
+                            t.elapsed().as_secs() >= POLY_RERESOLVE_SECS
+                        }))
+                {
+                    last_attempt.insert(fid, std::time::Instant::now());
+                    match polymarket::resolve_market(&http, &cfg.gamma_url, &m.home, &m.away, m.start_ms).await {
+                        Ok(Some(market)) => {
+                            tracing::info!(
+                                "Polymarket market resolved for {} vs {}: {}",
+                                m.home, m.away, market.slug
+                            );
+                            resolved.insert(fid, Some(market));
+                        }
+                        Ok(None) => {
+                            tracing::debug!("no Polymarket market for {} vs {}", m.home, m.away);
+                            resolved.insert(fid, None);
+                        }
+                        Err(e) => tracing::debug!("polymarket resolve failed: {e}"),
+                    }
+                }
+
+                if let Some(Some(market)) = resolved.get(&fid) {
+                    match polymarket::fetch_prices(&http, &cfg.clob_url, market).await {
+                        Ok(prices) => engine.write().unwrap().set_polymarket(fid, prices),
+                        Err(e) => tracing::debug!("polymarket prices failed for {fid}: {e}"),
+                    }
+                }
             }
         }
     });
@@ -379,9 +492,10 @@ enum Event {
 }
 
 async fn run_live(cfg: Config) -> anyhow::Result<()> {
-    let labels: api::SharedLabels =
-        Arc::new(RwLock::new(fetch_fixture_labels(&cfg.txline).await));
-    spawn_label_refresh(labels.clone(), cfg.txline.clone(), None);
+    let (initial_labels, initial_meta) = fetch_fixture_snapshot(&cfg.txline).await;
+    let labels: api::SharedLabels = Arc::new(RwLock::new(initial_labels));
+    let meta: polymarket::SharedFixtureMeta = Arc::new(RwLock::new(initial_meta));
+    spawn_label_refresh(labels.clone(), cfg.txline.clone(), None, Some(meta.clone()));
     let client = txline::TxLineClient::new(cfg.txline.clone());
 
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Event>();
@@ -426,6 +540,7 @@ async fn run_live(cfg: Config) -> anyhow::Result<()> {
         tokio::spawn(async move { spawn_api_server(state, port).await; });
     }
     spawn_settlement_verifier(engine.clone(), cfg.txline.clone(), cfg.solana.clone());
+    spawn_polymarket_poller(engine.clone(), meta.clone(), cfg.polymarket.clone());
 
     tracing::info!("Live loop started — Ctrl-C to stop.");
     loop {
@@ -812,9 +927,11 @@ async fn run_tail(dir: &str, cfg: Config) -> anyhow::Result<()> {
     // resolved at *file creation time* right into the filename, so fall back
     // to that for anything the live snapshot no longer knows about.
     let mut initial = labels_from_recordings_dir(dir);
-    initial.extend(fetch_fixture_labels(&cfg.txline).await);
+    let (snapshot_labels, initial_meta) = fetch_fixture_snapshot(&cfg.txline).await;
+    initial.extend(snapshot_labels);
     let labels: api::SharedLabels = Arc::new(RwLock::new(initial));
-    spawn_label_refresh(labels.clone(), cfg.txline.clone(), Some(dir.to_string()));
+    let meta: polymarket::SharedFixtureMeta = Arc::new(RwLock::new(initial_meta));
+    spawn_label_refresh(labels.clone(), cfg.txline.clone(), Some(dir.to_string()), Some(meta.clone()));
     let engine = Arc::new(RwLock::new(engine::Engine::new(cfg.quoting.clone(), cfg.risk.clone())));
     let mut taker = taker::Taker::new(cfg.taker.clone());
 
@@ -825,6 +942,7 @@ async fn run_tail(dir: &str, cfg: Config) -> anyhow::Result<()> {
         tokio::spawn(async move { spawn_api_server(state, port).await; });
     }
     spawn_settlement_verifier(engine.clone(), cfg.txline.clone(), cfg.solana.clone());
+    spawn_polymarket_poller(engine.clone(), meta.clone(), cfg.polymarket.clone());
 
     {
         let mut eng = engine.write().unwrap();

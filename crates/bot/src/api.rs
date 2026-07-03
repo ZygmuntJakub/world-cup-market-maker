@@ -362,6 +362,9 @@ struct DashboardFixtureDto {
     /// Rolling danger-meter samples (oldest first) — the volatility signal
     /// behind spread widening.
     danger_history: Vec<f64>,
+    /// Live Polymarket midpoints for the same match — the real-venue
+    /// benchmark our fair value is compared against.
+    polymarket: Option<PolymarketDto>,
     quote: Option<QuoteDto>,
     max_loss_usdc: f64,
     /// Mark-to-market P&L at the current fair value.
@@ -369,6 +372,15 @@ struct DashboardFixtureDto {
     /// Actual trade activity for this fixture — the quote table alone shows
     /// what we're *willing* to trade at, not what's actually been filled.
     position: Option<FixturePositionDto>,
+}
+
+#[derive(Serialize)]
+struct PolymarketDto {
+    home: f64,
+    draw: f64,
+    away: f64,
+    /// Seconds since the venue was last sampled — staleness guard for the UI.
+    age_secs: u64,
 }
 
 #[derive(Serialize)]
@@ -528,6 +540,17 @@ fn build_dashboard(engine: &Engine, labels: &SharedLabels) -> DashboardDto {
             finished: engine.is_finished(fid),
             verification: engine.verification(fid).map(VerificationDto::from),
             danger_history: engine.danger_history(fid),
+            polymarket: engine.polymarket(fid).map(|p| {
+                let now_ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default().as_millis() as u64;
+                PolymarketDto {
+                    home: p.home,
+                    draw: p.draw,
+                    away: p.away,
+                    age_secs: now_ms.saturating_sub(p.sampled_at_ms) / 1000,
+                }
+            }),
             quote: engine.quote(fid).map(QuoteDto::from),
             max_loss_usdc: book.map(|b| b.max_loss()).unwrap_or(0.0),
             unrealized_pnl_usdc,
