@@ -996,7 +996,14 @@ async fn run_tail(dir: &str, cfg: Config) -> anyhow::Result<()> {
     loop {
         tokio::select! {
             _ = poll_ticker.tick() => {
-                if let Err(e) = tail_new_lines(dir, &mut offsets, &engine, &mut taker, &labels.read().unwrap()) {
+                // Snapshot the label map instead of holding its read lock
+                // across the scan: the scan takes the engine write lock per
+                // line, the SSE broadcaster takes engine→labels, and a
+                // queued labels *writer* (5-min refresh) blocks new readers
+                // — holding labels here closed a deadlock cycle that froze
+                // the whole bot mid-rebuild (seen live 2026-07-03).
+                let labels_snapshot = labels.read().unwrap().clone();
+                if let Err(e) = tail_new_lines(dir, &mut offsets, &engine, &mut taker, &labels_snapshot) {
                     tracing::warn!("tail scan error: {e}");
                 }
                 ticks_since_save += 1;

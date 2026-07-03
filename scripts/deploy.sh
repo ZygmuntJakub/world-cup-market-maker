@@ -95,8 +95,32 @@ SyslogIdentifier=txline-bot
 WantedBy=multi-user.target
 SERVICE
 
+# Watchdog: the bot once froze in a lock cycle while systemd still saw it
+# "active" — a liveness probe restarts it if /health stops answering.
+cat > /etc/systemd/system/txline-bot-watchdog.service <<'SERVICE'
+[Unit]
+Description=Restart txline-bot if /health stops responding
+
+[Service]
+Type=oneshot
+ExecStart=/bin/bash -c 'curl -sf -m 10 http://localhost:3000/health > /dev/null || (echo "health check failed — restarting txline-bot"; systemctl restart txline-bot)'
+SERVICE
+
+cat > /etc/systemd/system/txline-bot-watchdog.timer <<'SERVICE'
+[Unit]
+Description=txline-bot liveness probe every 2 minutes
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=2min
+
+[Install]
+WantedBy=timers.target
+SERVICE
+
 systemctl daemon-reload
 systemctl enable txline-bot
+systemctl enable --now txline-bot-watchdog.timer
 systemctl restart txline-bot
 sleep 2
 echo
