@@ -51,51 +51,65 @@ function Multiplier({ name, value }: { name: string; value: number }) {
   )
 }
 
-/// Our TxLINE-calibrated fair value vs the venue's live midpoints. The gap
-/// is a real, measurable mispricing on a market with real money on it.
-function PolymarketPanel({ fixture }: { fixture: DashboardFixture }) {
-  const pm = fixture.polymarket
+/// Our fair value vs the two external price sources: TxLINE's consensus
+/// (what we calibrate to) and Polymarket's live mid (a real-money venue).
+/// Deltas make deviation visible instead of hiding it in a multiplier.
+function VenueComparison({ fixture }: { fixture: DashboardFixture }) {
+  const pm = fixture.polymarket && fixture.polymarket.age_secs <= 120 ? fixture.polymarket : null
+  const tx = fixture.txline
   const q = fixture.quote
-  if (!pm || pm.age_secs > 120) return null
+  if (!tx && !pm) return null
 
-  const rows: Array<[string, number | null, number]> = [
-    ['Home', q && !q.skip ? q.home.fair_prob : null, pm.home],
-    ['Draw', q && !q.skip ? q.draw.fair_prob : null, pm.draw],
-    ['Away', q && !q.skip ? q.away.fair_prob : null, pm.away],
-  ]
+  const fair = (leg: 'home' | 'draw' | 'away') =>
+    q && !q.skip ? q[leg].fair_prob : null
+
+  const rows = (['home', 'draw', 'away'] as const).map((leg) => ({
+    name: leg[0].toUpperCase() + leg.slice(1),
+    fair: fair(leg),
+    tx: tx ? tx[leg] : null,
+    pm: pm ? pm[leg] : null,
+  }))
+
+  const delta = (fairV: number | null, other: number | null) =>
+    fairV !== null && other !== null ? fairV - other : null
+
+  const cell = (d: number | null, threshold: number) => (
+    <td className={`pl-1 pr-2 text-right ${
+      d === null ? 'text-neutral-700'
+        : Math.abs(d) >= threshold ? 'font-semibold text-amber-300' : 'text-neutral-500'
+    }`}>
+      {d !== null ? `${d >= 0 ? '+' : ''}${(d * 100).toFixed(1)}` : '—'}
+    </td>
+  )
 
   return (
     <div>
       <h3 className="mb-1.5 text-[11px] uppercase tracking-wide text-neutral-500">
-        Polymarket · live venue <span className="normal-case text-neutral-600">· {pm.age_secs}s ago</span>
+        Price sources · Δ in cents
+        {pm && <span className="normal-case text-neutral-600"> · PM {pm.age_secs}s ago</span>}
       </h3>
       <table className="w-full tabular-nums text-xs">
         <thead>
           <tr className="text-neutral-500">
             <th className="pr-2 text-left font-normal">Leg</th>
-            <th className="px-2 text-right font-normal">Our fair</th>
-            <th className="px-2 text-right font-normal">PM mid</th>
-            <th className="pl-2 text-right font-normal">Edge</th>
+            <th className="px-2 text-right font-normal">Fair</th>
+            <th className="px-2 text-right font-normal">TxLINE</th>
+            <th className="pl-1 pr-2 text-right font-normal">Δ</th>
+            <th className="px-2 text-right font-normal">PM</th>
+            <th className="pl-1 pr-2 text-right font-normal">Δ</th>
           </tr>
         </thead>
         <tbody>
-          {rows.map(([name, fair, mid]) => {
-            const edge = fair !== null ? fair - mid : null
-            const big = edge !== null && Math.abs(edge) >= 0.03
-            return (
-              <tr key={name} className="border-t border-neutral-800/60">
-                <td className="py-1 pr-2 text-left text-neutral-400">{name}</td>
-                <td className="px-2 text-right text-neutral-300">{fair !== null ? fair.toFixed(3) : '—'}</td>
-                <td className="px-2 text-right text-neutral-300">{mid.toFixed(3)}</td>
-                <td className={`pl-2 text-right ${
-                  edge === null ? 'text-neutral-600'
-                    : big ? 'font-semibold text-amber-300' : 'text-neutral-400'
-                }`}>
-                  {edge !== null ? `${edge >= 0 ? '+' : ''}${(edge * 100).toFixed(1)}¢` : '—'}
-                </td>
-              </tr>
-            )
-          })}
+          {rows.map((r) => (
+            <tr key={r.name} className="border-t border-neutral-800/60">
+              <td className="py-1 pr-2 text-left text-neutral-400">{r.name}</td>
+              <td className="px-2 text-right text-neutral-200">{r.fair !== null ? r.fair.toFixed(3) : '—'}</td>
+              <td className="px-2 text-right text-neutral-400">{r.tx !== null ? r.tx.toFixed(3) : '—'}</td>
+              {cell(delta(r.fair, r.tx), 0.05)}
+              <td className="px-2 text-right text-neutral-400">{r.pm !== null ? r.pm.toFixed(3) : '—'}</td>
+              {cell(delta(r.fair, r.pm), 0.03)}
+            </tr>
+          ))}
         </tbody>
       </table>
     </div>
@@ -212,7 +226,7 @@ export function FixtureDrawer({
             </div>
           )}
 
-          <PolymarketPanel fixture={fixture} />
+          <VenueComparison fixture={fixture} />
 
           {tape && <OutcomeMatrix tape={tape} />}
 

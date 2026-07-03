@@ -211,6 +211,14 @@ const POLY_PRE_WINDOW_MS: i64 = 48 * 3_600_000;
 const POLY_POST_WINDOW_MS: i64 = 5 * 3_600_000;
 /// Re-attempt market resolution for unresolved fixtures this often.
 const POLY_RERESOLVE_SECS: u64 = 600;
+/// Base poller tick — the fastest (post-goal burst) cadence.
+const POLY_TICK_SECS: u64 = 2;
+/// Post-goal burst window: sample every tick, because venue convergence in
+/// the minutes after a goal is exactly what markout analysis measures.
+const POLY_GOAL_BURST_MS: u64 = 180_000;
+/// In-play (no recent goal): every 3rd tick (~6s). Pre-match: every 15th (~30s).
+const POLY_INPLAY_EVERY: u64 = 3;
+const POLY_PREMATCH_EVERY: u64 = 15;
 
 /// Polls Polymarket CLOB midpoints for every fixture near or in play and
 /// feeds them to the engine — the live-venue benchmark next to our fair
@@ -232,16 +240,20 @@ fn spawn_polymarket_poller(
         // fixture → Some(resolved market) | None (tried, not found yet)
         let mut resolved: HashMap<i64, Option<polymarket::PolyMarketRef>> = HashMap::new();
         let mut last_attempt: HashMap<i64, std::time::Instant> = HashMap::new();
-        let mut ticker = tokio::time::interval(std::time::Duration::from_secs(cfg.poll_secs.max(2)));
+        let mut ticker = tokio::time::interval(std::time::Duration::from_secs(POLY_TICK_SECS));
+        let mut tick: u64 = 0;
 
         loop {
             ticker.tick().await;
+            tick += 1;
             let now_ms = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap_or_default().as_millis() as i64;
 
-            // Fixtures worth polling: known to the engine, not finished,
-            // with snapshot meta, and inside the kickoff window.
+            // Fixtures worth polling this tick. Cadence is adaptive: a
+            // post-goal burst samples every tick (the venue-convergence
+            // window markout analysis measures), in-play is ~6s, and
+            // pre-match ~30s.
             let candidates: Vec<(i64, polymarket::FixtureMeta)> = {
                 let eng = engine.read().unwrap();
                 let meta = meta.read().unwrap();
@@ -251,6 +263,17 @@ fn spawn_polymarket_poller(
                     .filter(|(_, m)| {
                         now_ms > m.start_ms - POLY_PRE_WINDOW_MS
                             && now_ms < m.start_ms + POLY_POST_WINDOW_MS
+                    })
+                    .filter(|(fid, _)| {
+                        if !eng.is_in_running(*fid) {
+                            return tick % POLY_PREMATCH_EVERY == 0;
+                        }
+                        let since_goal = (now_ms as u64).saturating_sub(eng.last_goal_ms(*fid));
+                        if eng.last_goal_ms(*fid) > 0 && since_goal < POLY_GOAL_BURST_MS {
+                            true // burst: every tick
+                        } else {
+                            tick % POLY_INPLAY_EVERY == 0
+                        }
                     })
                     .collect()
             };

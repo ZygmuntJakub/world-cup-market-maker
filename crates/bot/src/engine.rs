@@ -488,6 +488,17 @@ impl Engine {
         self.fixtures.get(&fixture_id).and_then(|fx| fx.polymarket.as_ref())
     }
 
+    /// Latest TxLINE 1X2 odds for this fixture (home, draw, away decimal).
+    pub fn market_odds(&self, fixture_id: i64) -> Option<(f64, f64, f64)> {
+        self.fixtures.get(&fixture_id).and_then(|fx| fx.market_odds)
+    }
+
+    /// Event timestamp of the last goal — the Polymarket poller bursts its
+    /// sampling right after goals, the window markout analysis cares about.
+    pub fn last_goal_ms(&self, fixture_id: i64) -> u64 {
+        self.fixtures.get(&fixture_id).map(|fx| fx.last_goal_ms).unwrap_or(0)
+    }
+
     /// Settled matches in settlement order — the portfolio's equity curve.
     pub fn settlement_history(&self) -> &[SettledMatch] {
         &self.history

@@ -86,9 +86,6 @@ pub struct PolymarketConfig {
     pub gamma_url: String,
     #[serde(default = "default_poly_clob")]
     pub clob_url: String,
-    /// Midpoint poll cadence for tracked fixtures.
-    #[serde(default = "default_poly_poll_secs")]
-    pub poll_secs: u64,
     /// Every sample is appended here (one NDJSON file per day) joined with
     /// our own fair value — the dataset for cross-venue markout analysis.
     /// Venue prices are irreproducible after the fact, unlike our own
@@ -100,7 +97,6 @@ pub struct PolymarketConfig {
 fn default_poly_enabled() -> bool { true }
 fn default_poly_gamma() -> String { "https://gamma-api.polymarket.com".into() }
 fn default_poly_clob() -> String { "https://clob.polymarket.com".into() }
-fn default_poly_poll_secs() -> u64 { 6 }
 fn default_poly_samples_dir() -> String { "recordings/analytics".into() }
 
 impl Default for PolymarketConfig {
@@ -109,7 +105,6 @@ impl Default for PolymarketConfig {
             enabled: default_poly_enabled(),
             gamma_url: default_poly_gamma(),
             clob_url: default_poly_clob(),
-            poll_secs: default_poly_poll_secs(),
             samples_dir: default_poly_samples_dir(),
         }
     }

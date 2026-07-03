@@ -365,6 +365,8 @@ struct DashboardFixtureDto {
     /// Live Polymarket midpoints for the same match — the real-venue
     /// benchmark our fair value is compared against.
     polymarket: Option<PolymarketDto>,
+    /// TxLINE's de-vigged 1X2 implied probabilities (latest odds event).
+    txline: Option<TxlineImpliedDto>,
     quote: Option<QuoteDto>,
     max_loss_usdc: f64,
     /// Mark-to-market P&L at the current fair value.
@@ -381,6 +383,16 @@ struct PolymarketDto {
     away: f64,
     /// Seconds since the venue was last sampled — staleness guard for the UI.
     age_secs: u64,
+}
+
+/// TxLINE's de-vigged 1X2 consensus — the line our model calibrates to.
+/// Shown next to our fair value so deviation from the source is visible,
+/// not just encoded in the divergence multiplier.
+#[derive(Serialize)]
+struct TxlineImpliedDto {
+    home: f64,
+    draw: f64,
+    away: f64,
 }
 
 #[derive(Serialize)]
@@ -549,6 +561,14 @@ fn build_dashboard(engine: &Engine, labels: &SharedLabels) -> DashboardDto {
                     draw: p.draw,
                     away: p.away,
                     age_secs: now_ms.saturating_sub(p.sampled_at_ms) / 1000,
+                }
+            }),
+            txline: engine.market_odds(fid).map(|(h, d, a)| {
+                let inv = 1.0 / h + 1.0 / d + 1.0 / a;
+                TxlineImpliedDto {
+                    home: (1.0 / h) / inv,
+                    draw: (1.0 / d) / inv,
+                    away: (1.0 / a) / inv,
                 }
             }),
             quote: engine.quote(fid).map(QuoteDto::from),

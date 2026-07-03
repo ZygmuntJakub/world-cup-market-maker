@@ -118,6 +118,12 @@ export interface DashboardFixture {
     away: number
     age_secs: number
   } | null
+  /// TxLINE's de-vigged 1X2 consensus — the line our model calibrates to.
+  txline: {
+    home: number
+    draw: number
+    away: number
+  } | null
   quote: Quote | null
   max_loss_usdc: number
   /// Mark-to-market P&L at the current fair value.
