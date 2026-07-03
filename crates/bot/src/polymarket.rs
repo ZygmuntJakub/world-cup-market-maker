@@ -60,28 +60,33 @@ pub struct PolyPrices {
     pub sampled_at_ms: u64,
 }
 
+/// Civil date (y, m, d) from ms since epoch — valid 1970..2099.
+fn civil_date(ts_ms: i64) -> (i64, usize, i64) {
+    let days = ts_ms / 86_400_000;
+    let mut y = 1970i64;
+    let mut rem = days;
+    loop {
+        let leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
+        let len = if leap { 366 } else { 365 };
+        if rem < len { break; }
+        rem -= len;
+        y += 1;
+    }
+    let leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
+    let months = [31, if leap {29} else {28}, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+    let mut m = 0usize;
+    while rem >= months[m] { rem -= months[m]; m += 1; }
+    (y, m + 1, rem + 1)
+}
+
 /// Candidate event slugs for a fixture. A kickoff near midnight UTC can put
 /// the slug's date a day off from the fixture's own — try the ±1 window.
 pub fn slug_candidates(home: &str, away: &str, start_ms: i64) -> Vec<String> {
     let (Some(h), Some(a)) = (fifa_code(home), fifa_code(away)) else { return Vec::new() };
     let day = 86_400_000i64;
     [start_ms, start_ms - day, start_ms + day].iter().map(|ts| {
-        let days = ts / day;
-        // civil date from days since epoch (valid 1970..2099, no leap-second care)
-        let mut y = 1970i64;
-        let mut rem = days;
-        loop {
-            let leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
-            let len = if leap { 366 } else { 365 };
-            if rem < len { break; }
-            rem -= len;
-            y += 1;
-        }
-        let leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
-        let months = [31, if leap {29} else {28}, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
-        let mut m = 0usize;
-        while rem >= months[m] { rem -= months[m]; m += 1; }
-        format!("fifwc-{h}-{a}-{y:04}-{:02}-{:02}", m + 1, rem + 1)
+        let (y, m, d) = civil_date(*ts);
+        format!("fifwc-{h}-{a}-{y:04}-{m:02}-{d:02}")
     }).collect()
 }
 
@@ -179,6 +184,37 @@ pub async fn fetch_prices(
     })
 }
 
+/// One joined analytics record: our engine's view and the venue's, at the
+/// same instant. Appended per poll to a daily NDJSON file — venue prices
+/// can't be re-fetched later, so this is the raw dataset for markout /
+/// latency-edge analysis toward live deployment.
+#[derive(Debug, serde::Serialize)]
+pub struct AnalyticsSample {
+    pub ts_ms: u64,
+    pub fixture_id: i64,
+    pub minute: u32,
+    pub score: (u8, u8),
+    pub in_running: bool,
+    /// Our fair value [home, draw, away] — absent pre-match / not quoting.
+    pub fair: Option<[f64; 3]>,
+    pub half_spread: Option<f64>,
+    /// Venue midpoints [home, draw, away].
+    pub pm: [f64; 3],
+}
+
+/// Appends one sample to `<dir>/pm-samples-<YYYY-MM-DD>.ndjson`.
+pub fn append_sample(dir: &str, sample: &AnalyticsSample) -> Result<(), BotError> {
+    use std::io::Write as _;
+    std::fs::create_dir_all(dir)?;
+    let (y, m, d) = civil_date(sample.ts_ms as i64);
+    let path = format!("{dir}/pm-samples-{y:04}-{m:02}-{d:02}.ndjson");
+    let mut f = std::fs::OpenOptions::new().create(true).append(true).open(path)?;
+    let line = serde_json::to_string(sample)
+        .map_err(|e| BotError::Trading(format!("sample encode: {e}")))?;
+    writeln!(f, "{line}")?;
+    Ok(())
+}
+
 /// Fixture metadata needed for market resolution, from the TxLINE snapshot.
 #[derive(Debug, Clone)]
 pub struct FixtureMeta {
@@ -208,6 +244,30 @@ mod tests {
     #[test]
     fn test_unknown_team_yields_no_candidates() {
         assert!(slug_candidates("Narnia", "England", 1783094400000).is_empty());
+    }
+
+    #[test]
+    fn test_analytics_sample_appends_daily_ndjson() {
+        let dir = "/tmp/test_pm_samples";
+        let _ = std::fs::remove_dir_all(dir);
+        let sample = AnalyticsSample {
+            ts_ms: 1783267200000, // 2026-07-05 16:00 UTC
+            fixture_id: 1,
+            minute: 12,
+            score: (1, 0),
+            in_running: true,
+            fair: Some([0.5, 0.3, 0.2]),
+            half_spread: Some(0.02),
+            pm: [0.45, 0.32, 0.23],
+        };
+        append_sample(dir, &sample).unwrap();
+        append_sample(dir, &sample).unwrap();
+        let content = std::fs::read_to_string(format!("{dir}/pm-samples-2026-07-05.ndjson")).unwrap();
+        assert_eq!(content.lines().count(), 2);
+        let parsed: serde_json::Value = serde_json::from_str(content.lines().next().unwrap()).unwrap();
+        assert_eq!(parsed["pm"][0], 0.45);
+        assert_eq!(parsed["score"][0], 1);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

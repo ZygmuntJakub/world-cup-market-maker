@@ -52,7 +52,7 @@ async function main() {
 
   console.log("statToProve:", v.statToProve);
 
-  const connection = new Connection("https://api.devnet.solana.com", "confirmed");
+  const connection = new Connection(process.env.RPC_URL ?? "https://api.devnet.solana.com", "confirmed");
   const dummy = Keypair.generate();
   // Unsigned simulation (sigVerify: false) — any funded system account can
   // be the fee payer; TxODDS' own oracle publisher always is.

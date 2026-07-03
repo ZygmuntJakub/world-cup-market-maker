@@ -281,7 +281,34 @@ fn spawn_polymarket_poller(
 
                 if let Some(Some(market)) = resolved.get(&fid) {
                     match polymarket::fetch_prices(&http, &cfg.clob_url, market).await {
-                        Ok(prices) => engine.write().unwrap().set_polymarket(fid, prices),
+                        Ok(prices) => {
+                            let sample = {
+                                let mut eng = engine.write().unwrap();
+                                eng.set_polymarket(fid, prices);
+                                // Joined record of both venues at this
+                                // instant — the markout-analysis dataset;
+                                // venue prices can't be re-fetched later.
+                                eng.match_state(fid).map(|state| polymarket::AnalyticsSample {
+                                    ts_ms: prices.sampled_at_ms,
+                                    fixture_id: fid,
+                                    minute: state.minute(),
+                                    score: (state.home_goals, state.away_goals),
+                                    in_running: eng.is_in_running(fid),
+                                    fair: eng.fair_value(fid).map(|f| [f.home_win, f.draw, f.away_win]),
+                                    half_spread: eng.quote(fid)
+                                        .filter(|q| !q.skip)
+                                        .map(|q| q.half_spread),
+                                    pm: [prices.home, prices.draw, prices.away],
+                                })
+                            };
+                            if !cfg.samples_dir.is_empty() {
+                                if let Some(sample) = sample {
+                                    if let Err(e) = polymarket::append_sample(&cfg.samples_dir, &sample) {
+                                        tracing::warn!("analytics sample write failed: {e}");
+                                    }
+                                }
+                            }
+                        }
                         Err(e) => tracing::debug!("polymarket prices failed for {fid}: {e}"),
                     }
                 }
