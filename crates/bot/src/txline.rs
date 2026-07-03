@@ -145,6 +145,10 @@ pub struct ScoreUpdate {
     /// (home, away) penalty-shootout goals, when the event carries them —
     /// the settlement tiebreak for a tie still level after extra time.
     pub shootout_goals: Option<(u8, u8)>,
+    /// (home, away) official goals from the Score.Total breakdown — the
+    /// settlement authority when present, since the Stats counters can
+    /// retain a VAR-disallowed goal.
+    pub official_goals: Option<(u8, u8)>,
     /// TxLINE event sequence number, for on-chain stat validation.
     pub seq: u64,
 }
@@ -170,7 +174,7 @@ impl ScoreUpdate {
         let pe_goals = |participant: &str| {
             raw.score[participant]["PE"]["Goals"].as_u64().map(|g| g as u8)
         };
-        let shootout_goals = match (pe_goals("Participant1"), pe_goals("Participant2")) {
+        let orient = |p1: Option<u8>, p2: Option<u8>| match (p1, p2) {
             (None, None) => None,
             (p1, p2) => {
                 let (p1, p2) = (p1.unwrap_or(0), p2.unwrap_or(0));
@@ -181,6 +185,16 @@ impl ScoreUpdate {
                 }
             }
         };
+        let shootout_goals = orient(pe_goals("Participant1"), pe_goals("Participant2"));
+
+        // The per-period Score breakdown's Total is the OFFICIAL result:
+        // the cumulative Stats counters can retain a VAR-disallowed goal
+        // (seen live: Portugal-Croatia finalised with Stats 2-2 but a
+        // correct Score.Total of 2-1). Settlement must prefer this.
+        let total_goals = |participant: &str| {
+            raw.score[participant]["Total"]["Goals"].as_u64().map(|g| g as u8)
+        };
+        let official_goals = orient(total_goals("Participant1"), total_goals("Participant2"));
 
         let clock_seconds = raw.clock.as_ref().map_or(0, |c| c.seconds);
         let home_goals = raw.stats.get("1")
@@ -200,6 +214,7 @@ impl ScoreUpdate {
             match_state: MatchState { home_goals, away_goals, clock_seconds, phase },
             timestamp_ms: raw.ts,
             shootout_goals,
+            official_goals,
             seq: raw.seq,
         }
     }

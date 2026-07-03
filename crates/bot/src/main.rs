@@ -328,7 +328,10 @@ async fn verify_settlement_once(
 }
 
 const VERIFY_POLL_SECS: u64 = 20;
-const VERIFY_MAX_ATTEMPTS: u32 = 5;
+/// A full-state rebuild verifies ~20 fixtures in a burst and public RPCs
+/// rate-limit it — transient failures must be retried patiently (30
+/// attempts × 20s ≈ 10 minutes) rather than marked failed forever.
+const VERIFY_MAX_ATTEMPTS: u32 = 30;
 
 /// Background auditor: drains settlements the engine queues on
 /// `game_finalised` and verifies each against Solana. Never gates trading —

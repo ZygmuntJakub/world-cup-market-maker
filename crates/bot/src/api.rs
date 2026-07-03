@@ -558,16 +558,26 @@ fn build_dashboard(engine: &Engine, labels: &SharedLabels) -> DashboardDto {
         })
     }).collect();
 
-    let history = engine.settlement_history().iter().map(|s| SettledMatchDto {
-        fixture_id: s.fixture_id,
-        label: label_for(labels, s.fixture_id),
-        home_goals: s.home_goals,
-        away_goals: s.away_goals,
-        result: format!("{:?}", s.result),
-        trades: s.trades,
-        realized_pnl_usdc: s.realized_pnl,
-        capital_after_usdc: s.capital_after,
-        timestamp_ms: s.timestamp_ms,
+    // Chronological by finalisation time. A restart re-ingests recordings
+    // in directory order, so raw settlement order can be scrambled — the
+    // displayed running capital is recomputed as a cumulative sum in match
+    // order so the equity curve always reads left-to-right in time.
+    let mut settled: Vec<_> = engine.settlement_history().to_vec();
+    settled.sort_by_key(|s| s.timestamp_ms);
+    let mut running = engine.starting_capital();
+    let history = settled.into_iter().map(|s| {
+        running += s.realized_pnl;
+        SettledMatchDto {
+            fixture_id: s.fixture_id,
+            label: label_for(labels, s.fixture_id),
+            home_goals: s.home_goals,
+            away_goals: s.away_goals,
+            result: format!("{:?}", s.result),
+            trades: s.trades,
+            realized_pnl_usdc: s.realized_pnl,
+            capital_after_usdc: running,
+            timestamp_ms: s.timestamp_ms,
+        }
     }).collect();
 
     let alerts = engine.recent_alerts(15).into_iter()

@@ -259,9 +259,21 @@ impl Engine {
         if matches!(update.action, ScoreAction::GameFinalised) {
             fx.in_running = false; // the result is official — stop quoting
             fx.finished = true;
+            // The Score.Total breakdown is the official result. The Stats
+            // counters can retain a VAR-disallowed goal (seen live) — never
+            // settle a book on them when the official figures are present.
+            let (oh, oa) = update.official_goals
+                .unwrap_or((update.home_goals, update.away_goals));
+            let var_discrepancy = (oh, oa) != (update.home_goals, update.away_goals);
+            fx.match_state.home_goals = oh;
+            fx.match_state.away_goals = oa;
+
             let first_finalisation = fx.verification.is_none();
             if first_finalisation {
                 fx.verification = Some(VerificationStatus::Pending);
+                // The on-chain audit proves the *feed counters* were
+                // anchored untampered — pass what TxLINE sent, not our
+                // VAR-corrected result.
                 self.pending_verifications.push(SettlementToVerify {
                     fixture_id: fid,
                     seq: update.seq,
@@ -280,8 +292,8 @@ impl Engine {
                 self.history.push(SettledMatch {
                     fixture_id: fid,
                     timestamp_ms: ts,
-                    home_goals: update.home_goals,
-                    away_goals: update.away_goals,
+                    home_goals: oh,
+                    away_goals: oa,
                     result: outcome.result,
                     trades,
                     realized_pnl: pnl,
@@ -289,13 +301,31 @@ impl Engine {
                 });
             }
             tracing::info!(
-                "Fixture {fid} finalised {}-{} — settled {:?} for {pnl:+.2} USDC realized",
-                update.home_goals, update.away_goals, outcome.result
+                "Fixture {fid} finalised {oh}-{oa} — settled {:?} for {pnl:+.2} USDC realized",
+                outcome.result
             );
+            if var_discrepancy {
+                tracing::warn!(
+                    "Fixture {fid}: official Score.Total {oh}-{oa} differs from Stats counters {}-{} \
+                     (VAR-disallowed goal retained in Stats) — settled at the official result",
+                    update.home_goals, update.away_goals
+                );
+            }
             if first_finalisation {
+                if var_discrepancy {
+                    self.push_tape(TapeEvent {
+                        fixture_id: fid, timestamp_ms: ts, minute,
+                        home_goals: oh, away_goals: oa,
+                        kind: TapeKind::Phase,
+                        detail: format!(
+                            "official result {oh}-{oa} overrides feed counters {}-{} (VAR)",
+                            update.home_goals, update.away_goals
+                        ),
+                    });
+                }
                 self.push_tape(TapeEvent {
                     fixture_id: fid, timestamp_ms: ts, minute,
-                    home_goals: h, away_goals: a,
+                    home_goals: oh, away_goals: oa,
                     kind: TapeKind::Settlement,
                     detail: format!("book settled {:?} · {pnl:+.2} USDC realized", outcome.result),
                 });
@@ -646,6 +676,7 @@ mod tests {
             },
             timestamp_ms: ts,
             shootout_goals: None,
+            official_goals: None,
             seq: 0,
         }
     }
@@ -732,6 +763,37 @@ mod tests {
         // Level after 120' — shootout decides the winner, not a Draw.
         assert_eq!(final_outcome(&state(1, 1), Some((2, 3))).result, Leg::Away);
         assert_eq!(final_outcome(&state(1, 1), Some((4, 2))).result, Leg::Home);
+    }
+
+    #[test]
+    fn test_var_disallowed_goal_settles_at_official_score() {
+        // Live case (Portugal-Croatia): a VAR-disallowed goal stays in the
+        // Stats counters, so game_finalised arrives with Stats 2-2 but the
+        // official Score.Total of 2-1. The book must settle Home, not Draw,
+        // and the displayed score must be the official one.
+        use crate::position::Direction;
+        let mut engine = Engine::new(test_quoting_cfg(), test_risk_cfg());
+        engine.on_odds(&odds(1, 1000));
+        assert!(engine.try_apply_fill(&Fill {
+            fixture_id: 1, leg: Leg::Home, direction: Direction::Long,
+            probability: 0.50, stake: 50.0, timestamp_ms: 1000,
+        }));
+
+        let mut fin = score(1, 2000, ScoreAction::GameFinalised, 5700);
+        fin.home_goals = 2;
+        fin.away_goals = 2;
+        fin.match_state.home_goals = 2;
+        fin.match_state.away_goals = 2;
+        fin.official_goals = Some((2, 1));
+        engine.on_score(&fin);
+
+        assert!((engine.positions().realized_pnl - 50.0).abs() < 1e-9,
+            "home leg must win at the official 2-1, got {}", engine.positions().realized_pnl);
+        let state = engine.match_state(1).unwrap();
+        assert_eq!((state.home_goals, state.away_goals), (2, 1));
+        assert_eq!(engine.settlement_history()[0].away_goals, 1);
+        // The audit still proves the raw feed counters that were anchored.
+        assert_eq!(engine.take_pending_verifications()[0].away_goals, 2);
     }
 
     #[test]
