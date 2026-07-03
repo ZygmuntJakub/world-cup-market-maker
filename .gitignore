@@ -6,3 +6,4 @@ scripts/txline-tokens.toml
 dashboard/node_modules/
 crates/bot/static/
 .playwright-mcp/
+PROJEKT.md
