@@ -215,10 +215,23 @@ impl Engine {
         // established clock instead of regressing the displayed minute.
         let prev_clock = fx.match_state.clock_seconds;
         let prev_phase = fx.match_state.phase.clone();
+        let prev_reg = fx.match_state.regulation_goals
+            .or_else(|| (prev_phase != MatchPhase::Regular)
+                .then_some((fx.match_state.home_goals, fx.match_state.away_goals)));
         fx.match_state = update.match_state.clone();
         if fx.match_state.clock_seconds == 0 && prev_clock > 0 {
             fx.match_state.clock_seconds = prev_clock;
         }
+        // Freeze the regulation score the moment the phase leaves Regular:
+        // the 90-minute markets (1X2, O/U 2.5) are determined by it, no
+        // matter what happens in extra time or the shootout. The first
+        // non-Regular event's counters are exactly the 90-minute score
+        // (extra time hasn't scored yet); later events must not move it.
+        fx.match_state.regulation_goals = if fx.match_state.phase == MatchPhase::Regular {
+            None
+        } else {
+            prev_reg.or(Some((fx.match_state.home_goals, fx.match_state.away_goals)))
+        };
         fx.danger.push(danger_action_key(&update.action), ts);
         if matches!(update.action, ScoreAction::Goal) {
             fx.last_goal_ms = ts;
@@ -259,14 +272,22 @@ impl Engine {
         if matches!(update.action, ScoreAction::GameFinalised) {
             fx.in_running = false; // the result is official — stop quoting
             fx.finished = true;
-            // The Score.Total breakdown is the official result. The Stats
-            // counters can retain a VAR-disallowed goal (seen live) — never
-            // settle a book on them when the official figures are present.
+            // The Score.Total breakdown is the official result (display).
+            // The Stats counters can retain a VAR-disallowed goal (seen
+            // live) — never trust them when the official figures exist.
             let (oh, oa) = update.official_goals
                 .unwrap_or((update.home_goals, update.away_goals));
             let var_discrepancy = (oh, oa) != (update.home_goals, update.away_goals);
             fx.match_state.home_goals = oh;
             fx.match_state.away_goals = oa;
+            // Settlement authority: the 90-minute score (Score H1+H2).
+            // 1X2 and O/U 2.5 are 90-minute markets — both TxLINE's and
+            // Polymarket's live prices confirm it (draw → ~1.0 after a
+            // drawn FT). Fallbacks: engine-frozen regulation score (phase
+            // transition), then the official total, then feed counters.
+            let (rh, ra) = update.regulation_goals
+                .or(fx.match_state.regulation_goals)
+                .unwrap_or((oh, oa));
 
             let first_finalisation = fx.verification.is_none();
             if first_finalisation {
@@ -282,7 +303,7 @@ impl Engine {
                     attempts: 0,
                 });
             }
-            let outcome = final_outcome(&fx.match_state, update.shootout_goals);
+            let outcome = final_outcome(rh, ra);
             let pnl = self.positions.settle_fixture(fid, outcome);
             if first_finalisation {
                 let trades = self.positions.book(fid).map(|b| {
@@ -292,8 +313,8 @@ impl Engine {
                 self.history.push(SettledMatch {
                     fixture_id: fid,
                     timestamp_ms: ts,
-                    home_goals: oh,
-                    away_goals: oa,
+                    home_goals: rh,
+                    away_goals: ra,
                     result: outcome.result,
                     trades,
                     realized_pnl: pnl,
@@ -301,7 +322,7 @@ impl Engine {
                 });
             }
             tracing::info!(
-                "Fixture {fid} finalised {oh}-{oa} — settled {:?} for {pnl:+.2} USDC realized",
+                "Fixture {fid} finalised {oh}-{oa} (90': {rh}-{ra}) — settled {:?} for {pnl:+.2} USDC realized",
                 outcome.result
             );
             if var_discrepancy {
@@ -599,25 +620,17 @@ impl Engine {
     }
 }
 
-/// The official resolution of a finished tie. Goals decide 1X2; a tie still
-/// level after extra time falls to the penalty shootout when the final event
-/// carries one, and only a genuinely drawn match (group stage) settles as
-/// Draw. Over/Under 2.5 counts the cumulative goals, which exclude the
-/// shootout by construction.
-fn final_outcome(state: &MatchState, shootout_goals: Option<(u8, u8)>) -> Outcome {
-    let (h, a) = (state.home_goals, state.away_goals);
-    let result = if h > a {
-        Leg::Home
-    } else if a > h {
-        Leg::Away
-    } else {
-        match shootout_goals {
-            Some((ph, pa)) if ph > pa => Leg::Home,
-            Some((ph, pa)) if pa > ph => Leg::Away,
-            _ => Leg::Draw,
-        }
+/// Resolution of the 90-minute markets from the regulation score. 1X2 and
+/// O/U 2.5 settle on 90 minutes by industry convention (confirmed live by
+/// both TxLINE and Polymarket pricing draw at ~1.0 after a drawn FT) —
+/// extra time and shootouts belong to different markets we don't quote.
+fn final_outcome(reg_home: u8, reg_away: u8) -> Outcome {
+    let result = match reg_home.cmp(&reg_away) {
+        std::cmp::Ordering::Greater => Leg::Home,
+        std::cmp::Ordering::Less    => Leg::Away,
+        std::cmp::Ordering::Equal   => Leg::Draw,
     };
-    Outcome { result, over25: h as u32 + a as u32 >= 3 }
+    Outcome { result, over25: reg_home as u32 + reg_away as u32 >= 3 }
 }
 
 /// Maps a TxLINE score action to the danger-meter's weighted action key.
@@ -684,10 +697,11 @@ mod tests {
                 away_goals: 0,
                 clock_seconds,
                 phase: MatchPhase::Regular,
+                regulation_goals: None,
             },
             timestamp_ms: ts,
-            shootout_goals: None,
             official_goals: None,
+            regulation_goals: None,
             seq: 0,
         }
     }
@@ -766,14 +780,61 @@ mod tests {
 
     #[test]
     fn test_final_outcome_resolution() {
-        let state = |h, a| MatchState { home_goals: h, away_goals: a, clock_seconds: 5700, phase: MatchPhase::Regular };
-        assert_eq!(final_outcome(&state(2, 1), None).result, Leg::Home);
-        assert!(final_outcome(&state(2, 1), None).over25);
-        assert_eq!(final_outcome(&state(0, 0), None).result, Leg::Draw);
-        assert!(!final_outcome(&state(0, 0), None).over25);
-        // Level after 120' — shootout decides the winner, not a Draw.
-        assert_eq!(final_outcome(&state(1, 1), Some((2, 3))).result, Leg::Away);
-        assert_eq!(final_outcome(&state(1, 1), Some((4, 2))).result, Leg::Home);
+        // 90-minute markets: the regulation score is the whole story.
+        assert_eq!(final_outcome(2, 1).result, Leg::Home);
+        assert!(final_outcome(2, 1).over25);
+        assert_eq!(final_outcome(0, 0).result, Leg::Draw);
+        assert!(!final_outcome(0, 0).over25);
+        // Level after 90' — the 1X2 settles as Draw, whatever extra time
+        // or the shootout later decide (that's a different market).
+        assert_eq!(final_outcome(1, 1).result, Leg::Draw);
+        assert!(final_outcome(2, 2).over25, "2-2 in regulation is Over 2.5");
+    }
+
+    #[test]
+    fn test_shootout_match_settles_as_draw_on_regulation_score() {
+        // Australia-Egypt live case: 1-1 after 90', Egypt won the shootout.
+        // The 1X2 market resolved Draw the moment regulation ended — both
+        // TxLINE and Polymarket priced draw at ~1.0 through extra time.
+        use crate::position::Direction;
+        let mut engine = Engine::new(test_quoting_cfg(), test_risk_cfg());
+        engine.on_odds(&odds(1, 1000));
+        assert!(engine.try_apply_fill(&Fill {
+            fixture_id: 1, leg: Leg::Draw, direction: Direction::Long,
+            probability: 0.25, stake: 20.0, timestamp_ms: 1000,
+        }));
+
+        let mut fin = score(1, 9_000_000, ScoreAction::GameFinalised, 7200);
+        fin.match_state.home_goals = 1;
+        fin.match_state.away_goals = 1;
+        fin.home_goals = 1;
+        fin.away_goals = 1;
+        fin.official_goals = Some((1, 1));
+        fin.regulation_goals = Some((1, 1));
+        engine.on_score(&fin);
+
+        // Long 20 @ 0.25 on Draw: draw won → +20 × (1/0.25 − 1) = +60.
+        assert!((engine.positions().realized_pnl - 60.0).abs() < 1e-9,
+            "draw must win at the 90' score, got {}", engine.positions().realized_pnl);
+        assert_eq!(engine.settlement_history()[0].result, Leg::Draw);
+    }
+
+    #[test]
+    fn test_no_quoting_in_extra_time() {
+        // The 90-minute markets are determined once regulation ends level —
+        // extra time must not produce quotes (nor taker fills).
+        let mut engine = Engine::new(test_quoting_cfg(), test_risk_cfg());
+        engine.on_odds(&odds(1, 1000));
+        assert!(!engine.quote(1).unwrap().skip, "quoting during regulation");
+
+        let mut et = score(1, 2000, ScoreAction::Other("clock_adjustment".into()), 5400);
+        et.match_state.phase = MatchPhase::ExtraTime;
+        et.match_state.home_goals = 1;
+        et.match_state.away_goals = 1;
+        engine.on_score(&et);
+        assert!(engine.quote(1).unwrap().skip, "no quotes in extra time");
+        // Regulation score frozen at the phase transition.
+        assert_eq!(engine.match_state(1).unwrap().regulation_goals, Some((1, 1)));
     }
 
     #[test]
@@ -942,6 +1003,7 @@ mod tests {
         // state must win over the engine's own (0-0, kickoff) default.
         let halftime = MatchState {
             home_goals: 0, away_goals: 1, clock_seconds: 2700, phase: MatchPhase::Regular,
+            regulation_goals: None,
         };
         let mut engine = Engine::new(test_quoting_cfg(), test_risk_cfg());
         engine.seed_match_state(1, halftime.clone(), true);

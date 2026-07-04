@@ -98,7 +98,8 @@ function skipReason(fixture: DashboardFixture): string {
   if (fixture.finished) return 'full time — result settled'
   if (fixture.stale) return 'match ended — no updates for a while'
   if (!fixture.in_running) return 'not quoting — match hasn’t started yet'
-  if (fixture.phase === 'Penalties') return 'not quoting — penalty shootout'
+  if (fixture.phase === 'ExtraTime') return '90′ markets resolved (draw) — extra time not quoted'
+  if (fixture.phase === 'Penalties') return '90′ markets resolved (draw) — shootout not quoted'
   return 'not quoting — no market data yet'
 }
 

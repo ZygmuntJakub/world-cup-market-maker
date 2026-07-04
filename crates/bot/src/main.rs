@@ -1058,10 +1058,69 @@ async fn run_tail(dir: &str, cfg: Config) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Scans `dir` for `*.ndjson` files and processes any bytes appended since
-/// the last poll. Only consumes up to the last complete `\n` — a concurrent
-/// writer may have a partial line still in flight — so a torn read just
-/// waits for the next poll instead of erroring.
+/// One file being tailed: a buffered reader parked at the first unconsumed
+/// byte, plus the next complete line already parsed and waiting to be
+/// merged. Only complete lines (ending in `\n`) are consumed — a concurrent
+/// writer may have a partial line in flight.
+struct TailCursor {
+    path: std::path::PathBuf,
+    reader: std::io::BufReader<std::fs::File>,
+    offset: u64,
+    /// (recorder ts, stream, data) of the next line, if one is ready.
+    pending: Option<(u64, String, serde_json::Value)>,
+}
+
+impl TailCursor {
+    fn open(path: std::path::PathBuf, offset: u64) -> std::io::Result<Self> {
+        use std::io::{Seek, SeekFrom};
+        let mut file = std::fs::File::open(&path)?;
+        file.seek(SeekFrom::Start(offset))?;
+        let mut cur = Self {
+            path,
+            reader: std::io::BufReader::new(file),
+            offset,
+            pending: None,
+        };
+        cur.advance();
+        Ok(cur)
+    }
+
+    /// Reads lines until one parses (or input runs out), consuming the
+    /// offset for every complete line read — unparseable lines are skipped
+    /// but never re-read.
+    fn advance(&mut self) {
+        use std::io::BufRead;
+        self.pending = None;
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let n = match self.reader.read_line(&mut line) {
+                Ok(n) => n,
+                Err(_) => return,
+            };
+            if n == 0 || !line.ends_with('\n') {
+                return; // EOF or torn write — wait for the next poll
+            }
+            self.offset += n as u64;
+            if line.trim().is_empty() { continue; }
+            let Ok(obj) = serde_json::from_str::<serde_json::Value>(&line) else { continue };
+            let ts = obj["ts"].as_u64().unwrap_or(0);
+            let stream = obj["stream"].as_str().unwrap_or("").to_string();
+            self.pending = Some((ts, stream, obj["data"].clone()));
+            return;
+        }
+    }
+}
+
+/// Scans `dir` for `*.ndjson` files and processes bytes appended since the
+/// last poll — **merged across files by the recorder's timestamp**, not
+/// file-by-file. The recorder wrote all fixtures concurrently, so a rebuild
+/// that consumed one whole file at a time replayed a history that never
+/// happened: capital (and thus the risk gate's decisions) evolved in a
+/// different order on every run. A k-way merge by (ts, path) reproduces the
+/// real interleaving — every rebuild now yields the identical, chronology-
+/// true history. Live tailing is unchanged in effect: new bytes arrive in
+/// ts order anyway.
 fn tail_new_lines(
     dir: &str,
     offsets: &mut HashMap<std::path::PathBuf, u64>,
@@ -1069,35 +1128,40 @@ fn tail_new_lines(
     taker: &mut taker::Taker,
     labels: &HashMap<i64, String>,
 ) -> std::io::Result<()> {
-    use std::io::{Read, Seek, SeekFrom};
+    // Deterministic file order for tie-breaking equal timestamps.
+    let mut paths: Vec<std::path::PathBuf> = std::fs::read_dir(dir)?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("ndjson"))
+        .collect();
+    paths.sort();
 
-    for entry in std::fs::read_dir(dir)? {
-        let entry = entry?;
-        let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) != Some("ndjson") { continue; }
-
-        let len = entry.metadata()?.len();
+    let mut cursors: Vec<TailCursor> = Vec::new();
+    for path in paths {
+        let len = std::fs::metadata(&path)?.len();
         let offset = offsets.get(&path).copied().unwrap_or(0);
         if len <= offset { continue; }
+        cursors.push(TailCursor::open(path, offset)?);
+    }
 
-        let mut file = std::fs::File::open(&path)?;
-        file.seek(SeekFrom::Start(offset))?;
-        let mut buf = Vec::new();
-        file.read_to_end(&mut buf)?;
+    // K-way merge: always consume the globally oldest pending line.
+    loop {
+        let Some(idx) = cursors.iter().enumerate()
+            .filter(|(_, c)| c.pending.is_some())
+            .min_by_key(|(i, c)| (c.pending.as_ref().unwrap().0, *i))
+            .map(|(i, _)| i)
+        else { break };
 
-        let Some(last_nl) = buf.iter().rposition(|&b| b == b'\n') else { continue };
-        let Ok(text) = std::str::from_utf8(&buf[..=last_nl]) else { continue };
-
-        for line in text.lines() {
-            if line.trim().is_empty() { continue; }
-            let Ok(obj) = serde_json::from_str::<serde_json::Value>(line) else { continue };
-            let stream = obj["stream"].as_str().unwrap_or("").to_string();
-            let data = obj["data"].clone();
+        let (_, stream, data) = cursors[idx].pending.take().expect("pending checked");
+        {
             let mut eng = engine.write().unwrap();
             process_ndjson_event(&stream, data, &mut eng, taker, labels);
         }
+        cursors[idx].advance();
+    }
 
-        offsets.insert(path, offset + last_nl as u64 + 1);
+    for cur in cursors {
+        offsets.insert(cur.path, cur.offset);
     }
     Ok(())
 }
@@ -1173,6 +1237,7 @@ mod tests {
 
         let halftime = model::MatchState {
             home_goals: 0, away_goals: 1, clock_seconds: 2700, phase: model::MatchPhase::Regular,
+            regulation_goals: None,
         };
         let states = vec![(18179764i64, halftime.clone(), true)];
 
@@ -1192,5 +1257,48 @@ mod tests {
     fn test_load_tail_offsets_missing_file_returns_empty() {
         let offsets = load_tail_offsets("/tmp/does_not_exist_xyz_456");
         assert!(offsets.is_empty());
+    }
+
+    #[test]
+    fn test_tail_merges_files_by_timestamp() {
+        // Two fixtures recorded concurrently: file order must NOT dictate
+        // processing order — the recorder timestamp must. The engine's
+        // global tape preserves insertion order, so it exposes the merge.
+        let dir = "/tmp/test_tail_ts_merge";
+        let _ = std::fs::remove_dir_all(dir);
+        std::fs::create_dir_all(dir).unwrap();
+        let goal = |fid: i64, ts: u64, h: u8, a: u8| format!(
+            "{{\"stream\":\"scores\",\"ts\":{ts},\"data\":{{\"FixtureId\":{fid},\"Ts\":{ts},\"Action\":\"goal\",\"Seq\":1,\"StatusId\":2,\"Stats\":{{\"1\":{h},\"2\":{a}}}}}}}\n"
+        );
+        // File "1_a" holds fixture 1 events at ts 100 and 300;
+        // file "2_b" holds fixture 2's event at ts 200 — in between.
+        std::fs::write(format!("{dir}/1_a.ndjson"),
+            format!("{}{}", goal(1, 100, 1, 0), goal(1, 300, 2, 0))).unwrap();
+        std::fs::write(format!("{dir}/2_b.ndjson"), goal(2, 200, 1, 0)).unwrap();
+
+        let engine = Arc::new(RwLock::new(engine::Engine::new(
+            crate::config::QuotingConfig {
+                base_spread: 0.02, post_goal_mult: 3.0, endgame_mult: 1.5,
+                quote_refresh_secs: 5, offer_expiry_secs: 30,
+                divergence_threshold: 0.05, divergence_mult: 2.0,
+            },
+            crate::config::RiskConfig {
+                capital_usdc: 1000.0, max_exposure_pct: 0.10,
+                yellow_threshold_pct: 0.7, red_threshold_pct: 0.9,
+                circuit_breaker_pct: 0.2,
+            },
+        )));
+        let mut taker = taker::Taker::new(crate::config::TakerConfig {
+            trade_probability: 0.0, min_stake_usdc: 1.0, max_stake_usdc: 2.0, seed: 1,
+        });
+        let mut offsets = HashMap::new();
+        tail_new_lines(dir, &mut offsets, &engine, &mut taker, &HashMap::new()).unwrap();
+
+        let eng = engine.read().unwrap();
+        let order: Vec<(i64, u64)> = eng.recent_alerts(10).iter().rev()
+            .map(|e| (e.fixture_id, e.timestamp_ms)).collect();
+        assert_eq!(order, vec![(1, 100), (2, 200), (1, 300)],
+            "events must interleave by recorder timestamp, not by file");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -16,9 +16,12 @@ impl MatchPhase {
     /// Decode from TxLINE StatusId field observed in Netherlands vs Morocco data.
     pub fn from_status_id(id: u8) -> Self {
         match id {
-            7 | 8 | 9 => Self::ExtraTime,
-            11 | 12   => Self::Penalties,
-            _         => Self::Regular,
+            // 6 = the break after a drawn FT, awaiting extra time — the
+            // 90-minute markets are already determined at that point.
+            6 | 7 | 8 | 9 => Self::ExtraTime,
+            // 13 = after the shootout, awaiting finalisation.
+            11 | 12 | 13  => Self::Penalties,
+            _             => Self::Regular,
         }
     }
 }
@@ -40,6 +43,11 @@ pub struct MatchState {
     /// Clock.Seconds from TxLINE scores stream.
     pub clock_seconds: u32,
     pub phase: MatchPhase,
+    /// The score at the end of regulation, frozen by the engine when the
+    /// phase first leaves Regular. The 90-minute markets (1X2, O/U 2.5)
+    /// are determined by this, not by anything that happens in extra time.
+    #[serde(default)]
+    pub regulation_goals: Option<(u8, u8)>,
 }
 
 impl MatchState {
@@ -209,14 +217,19 @@ pub fn adjust_lambdas(lh: f64, la: f64, state: &MatchState) -> (f64, f64) {
 // ── Fair value ────────────────────────────────────────────────────────────────
 
 pub fn fair_value(odds: &MarketOdds, state: &MatchState) -> FairValue {
-    // Penalties: Poisson doesn't apply. Empirical home edge ~51.5% vs 48.5%.
-    // No more field goals will be scored, so O/U 2.5 is determined by current score.
-    if state.phase == MatchPhase::Penalties {
-        let total = (state.home_goals + state.away_goals) as i32;
+    // 1X2 and O/U 2.5 are 90-minute markets (industry convention, and both
+    // TxLINE's and Polymarket's live prices confirm it: after a drawn FT
+    // the draw goes to ~1.0). Extra time exists only when regulation ended
+    // level, so once the phase leaves Regular both markets are determined:
+    // Draw won, and the goal total is frozen at the regulation score.
+    if state.phase != MatchPhase::Regular {
+        let (rh, ra) = state.regulation_goals
+            .unwrap_or((state.home_goals, state.away_goals));
+        let total = (rh + ra) as i32;
         return FairValue {
-            home_win: 0.515,
-            draw: 0.0,
-            away_win: 0.485,
+            home_win: 0.0,
+            draw: 1.0,
+            away_win: 0.0,
             over_25:  if total >= 3 { 1.0 } else { 0.0 },
             under_25: if total >= 3 { 0.0 } else { 1.0 },
             lambda_home: 0.0,
@@ -334,7 +347,7 @@ mod tests {
         // live state, fair value must roughly reproduce the market's own
         // implied (de-vigged) probabilities.
         let odds = MarketOdds { home: 2.60, draw: 3.10, away: 3.00 }; // ~level match, 41'
-        let state = MatchState { home_goals: 0, away_goals: 0, clock_seconds: 41 * 60, phase: MatchPhase::Regular };
+        let state = MatchState { home_goals: 0, away_goals: 0, clock_seconds: 41 * 60, phase: MatchPhase::Regular, regulation_goals: None };
         let fv = fair_value(&odds, &state);
 
         let inv = 1.0 / odds.home + 1.0 / odds.draw + 1.0 / odds.away;
@@ -350,7 +363,7 @@ mod tests {
     fn test_fair_value_regular_time() {
         // Brazil vs Japan 78 min, 1-1
         let odds = MarketOdds { home: 2.563, draw: 1.987, away: 9.378 };
-        let state = MatchState { home_goals: 1, away_goals: 1, clock_seconds: 78 * 60, phase: MatchPhase::Regular };
+        let state = MatchState { home_goals: 1, away_goals: 1, clock_seconds: 78 * 60, phase: MatchPhase::Regular, regulation_goals: None };
         let fv = fair_value(&odds, &state);
         assert!(fv.home_win + fv.draw + fv.away_win > 0.99);
         assert!(fv.over_25 > 0.0 && fv.over_25 < 1.0, "O25={:.3}", fv.over_25);
@@ -359,44 +372,51 @@ mod tests {
     }
 
     #[test]
-    fn test_fair_value_extra_time() {
-        // Netherlands vs Morocco 115 min, 1-1 (ET 2nd half, StatusId=9)
+    fn test_fair_value_extra_time_is_determined() {
+        // Extra time exists only when 90' ended level: the 1X2 market is
+        // already resolved as Draw (confirmed live: TxLINE and Polymarket
+        // both price draw ~1.0 through ET), and O/U is frozen at the
+        // regulation score — an ET goal changes neither.
         let odds = MarketOdds { home: 2.1, draw: 2.5, away: 3.2 };
         let state = MatchState {
-            home_goals: 1, away_goals: 1,
+            home_goals: 2, away_goals: 1, // an ET goal already fell...
             clock_seconds: 115 * 60,
             phase: MatchPhase::ExtraTime,
+            regulation_goals: Some((1, 1)), // ...but 90' ended 1-1
         };
         let fv = fair_value(&odds, &state);
-        assert!(fv.home_win + fv.draw + fv.away_win > 0.99);
-        // 5 min left in ET → draw dominates (only ~5/5400 of full match remaining)
-        assert!(fv.draw > 0.5, "draw should dominate at 115min: {:.3}", fv.draw);
-        // 1-1 = 2 goals → need 1 more for over 2.5 → small but non-zero probability
-        assert!(fv.over_25 > 0.0 && fv.over_25 < 0.5, "O25={:.3}", fv.over_25);
-        println!("ET 115min 1-1: home={:.3} draw={:.3} away={:.3} O25={:.3}",
-            fv.home_win, fv.draw, fv.away_win, fv.over_25);
+        assert_eq!(fv.draw, 1.0, "draw won at 90'");
+        assert_eq!(fv.home_win, 0.0);
+        assert_eq!(fv.away_win, 0.0);
+        assert_eq!(fv.under_25, 1.0, "1-1 at 90' is Under 2.5 — ET goal irrelevant");
     }
 
     #[test]
     fn test_fair_value_penalties_under_25() {
-        // 1-1 going to penalties → field score won't change → under 2.5
+        // Shootout: the 90-minute markets were determined at full time.
         let odds = MarketOdds { home: 2.0, draw: 3.0, away: 2.0 };
-        let state = MatchState { home_goals: 1, away_goals: 1, phase: MatchPhase::Penalties, ..Default::default() };
+        let state = MatchState {
+            home_goals: 1, away_goals: 1, phase: MatchPhase::Penalties,
+            regulation_goals: Some((1, 1)), ..Default::default()
+        };
         let fv = fair_value(&odds, &state);
-        assert_eq!(fv.draw, 0.0, "no draw in penalties");
-        assert!((fv.home_win + fv.away_win - 1.0).abs() < 1e-9);
-        assert!(fv.home_win > fv.away_win, "slight home edge in pens");
-        assert_eq!(fv.over_25, 0.0, "1-1 in pens is under 2.5");
+        assert_eq!(fv.draw, 1.0, "1X2 resolved Draw at 90'");
+        assert_eq!(fv.over_25, 0.0, "1-1 at 90' is under 2.5");
         assert_eq!(fv.under_25, 1.0);
     }
 
     #[test]
     fn test_fair_value_penalties_over_25() {
-        // 2-1 after ET going to penalties → 3 goals total → over 2.5
+        // 2-2 in regulation that went to pens: Draw won, and 4 regulation
+        // goals mean Over 2.5 was settled long before the shootout.
         let odds = MarketOdds { home: 1.5, draw: 4.0, away: 5.0 };
-        let state = MatchState { home_goals: 2, away_goals: 1, phase: MatchPhase::Penalties, ..Default::default() };
+        let state = MatchState {
+            home_goals: 2, away_goals: 2, phase: MatchPhase::Penalties,
+            regulation_goals: Some((2, 2)), ..Default::default()
+        };
         let fv = fair_value(&odds, &state);
-        assert_eq!(fv.over_25, 1.0, "3 goals total → over 2.5 is settled");
+        assert_eq!(fv.draw, 1.0);
+        assert_eq!(fv.over_25, 1.0, "4 regulation goals → over 2.5");
         assert_eq!(fv.under_25, 0.0);
     }
 
@@ -421,8 +441,8 @@ mod tests {
 
     #[test]
     fn test_losing_team_attacks_more() {
-        let losing  = MatchState { home_goals: 0, away_goals: 1, clock_seconds: 60 * 60, phase: MatchPhase::Regular };
-        let winning = MatchState { home_goals: 1, away_goals: 0, clock_seconds: 60 * 60, phase: MatchPhase::Regular };
+        let losing  = MatchState { home_goals: 0, away_goals: 1, clock_seconds: 60 * 60, phase: MatchPhase::Regular, regulation_goals: None };
+        let winning = MatchState { home_goals: 1, away_goals: 0, clock_seconds: 60 * 60, phase: MatchPhase::Regular, regulation_goals: None };
         let (lh_losing, _)  = adjust_lambdas(1.5, 1.0, &losing);
         let (lh_winning, _) = adjust_lambdas(1.5, 1.0, &winning);
         assert!(lh_losing > lh_winning);

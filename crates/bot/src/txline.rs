@@ -142,13 +142,13 @@ pub struct ScoreUpdate {
     pub action: ScoreAction,
     pub match_state: MatchState,
     pub timestamp_ms: u64,
-    /// (home, away) penalty-shootout goals, when the event carries them —
-    /// the settlement tiebreak for a tie still level after extra time.
-    pub shootout_goals: Option<(u8, u8)>,
-    /// (home, away) official goals from the Score.Total breakdown — the
-    /// settlement authority when present, since the Stats counters can
-    /// retain a VAR-disallowed goal.
+    /// (home, away) official goals from the Score.Total breakdown (incl.
+    /// extra time, excl. shootout) — the display authority, since the
+    /// Stats counters can retain a VAR-disallowed goal.
     pub official_goals: Option<(u8, u8)>,
+    /// (home, away) goals after 90 minutes (Score H1+H2) — the settlement
+    /// authority: 1X2 and O/U 2.5 are 90-minute markets.
+    pub regulation_goals: Option<(u8, u8)>,
     /// TxLINE event sequence number, for on-chain stat validation.
     pub seq: u64,
 }
@@ -169,11 +169,6 @@ impl ScoreUpdate {
             other            => ScoreAction::Other(other.to_string()),
         };
 
-        // Penalty-shootout goals live only in the per-period Score
-        // breakdown (`PE`), never in the cumulative Stats counters.
-        let pe_goals = |participant: &str| {
-            raw.score[participant]["PE"]["Goals"].as_u64().map(|g| g as u8)
-        };
         let orient = |p1: Option<u8>, p2: Option<u8>| match (p1, p2) {
             (None, None) => None,
             (p1, p2) => {
@@ -185,8 +180,6 @@ impl ScoreUpdate {
                 }
             }
         };
-        let shootout_goals = orient(pe_goals("Participant1"), pe_goals("Participant2"));
-
         // The per-period Score breakdown's Total is the OFFICIAL result:
         // the cumulative Stats counters can retain a VAR-disallowed goal
         // (seen live: Portugal-Croatia finalised with Stats 2-2 but a
@@ -195,6 +188,18 @@ impl ScoreUpdate {
             raw.score[participant]["Total"]["Goals"].as_u64().map(|g| g as u8)
         };
         let official_goals = orient(total_goals("Participant1"), total_goals("Participant2"));
+
+        // Regulation-only goals (H1+H2): 1X2 and O/U 2.5 are 90-minute
+        // markets — extra-time goals do not count for settlement. A period
+        // with no goals often omits the Goals key entirely, so a missing
+        // key means 0 as long as the participant's Score object exists.
+        let reg_goals = |participant: &str| {
+            let p = &raw.score[participant];
+            if p.is_null() { return None }
+            let g = |half: &str| p[half]["Goals"].as_u64().unwrap_or(0) as u8;
+            Some(g("H1") + g("H2"))
+        };
+        let regulation_goals = orient(reg_goals("Participant1"), reg_goals("Participant2"));
 
         let clock_seconds = raw.clock.as_ref().map_or(0, |c| c.seconds);
         let home_goals = raw.stats.get("1")
@@ -211,10 +216,10 @@ impl ScoreUpdate {
             away_goals,
             clock_seconds,
             action,
-            match_state: MatchState { home_goals, away_goals, clock_seconds, phase },
+            match_state: MatchState { home_goals, away_goals, clock_seconds, phase, regulation_goals: None },
             timestamp_ms: raw.ts,
-            shootout_goals,
             official_goals,
+            regulation_goals,
             seq: raw.seq,
         }
     }

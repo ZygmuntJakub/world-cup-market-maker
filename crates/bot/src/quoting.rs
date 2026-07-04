@@ -98,8 +98,11 @@ pub fn compute_quote(ctx: &QuoteContext, cfg: &QuotingConfig) -> MarketQuote {
     if !ctx.in_running {
         return MarketQuote::skipped();
     }
-    // No 1X2 quote during penalty shootout — market doesn't exist.
-    if ctx.state.phase == MatchPhase::Penalties {
+    // The 90-minute markets are determined the moment regulation ends in a
+    // draw (extra time exists only then): 1X2 resolved as Draw, O/U frozen
+    // at the regulation score. Quoting a determined market is nonsense —
+    // stand down for extra time and the shootout, exactly like the venues.
+    if ctx.state.phase != MatchPhase::Regular {
         return MarketQuote::skipped();
     }
 
@@ -208,7 +211,7 @@ mod tests {
     }
 
     fn state_regular_60() -> MatchState {
-        MatchState { home_goals: 0, away_goals: 0, clock_seconds: 60 * 60, phase: MatchPhase::Regular }
+        MatchState { home_goals: 0, away_goals: 0, clock_seconds: 60 * 60, phase: MatchPhase::Regular, regulation_goals: None }
     }
 
     #[test]
@@ -291,20 +294,15 @@ mod tests {
     }
 
     #[test]
-    fn test_et_widens_vs_regular() {
+    fn test_no_quotes_outside_regulation() {
+        // The 90-minute markets are determined once regulation ends level —
+        // extra time and the shootout must produce no quotes at all.
         let fv = fair_60_30_10();
         let cfg = test_cfg();
-        // Regular 70 min (mid-game, not endgame) vs ET 95 min (early ET, not ET-endgame)
-        let state_reg = MatchState { clock_seconds: 70 * 60, phase: MatchPhase::Regular,  ..Default::default() };
         let state_et  = MatchState { clock_seconds: 95 * 60, phase: MatchPhase::ExtraTime, ..Default::default() };
-        let q_reg = compute_quote(&QuoteContext { fair: &fv, market_home: 1.80,
-            market_draw: 3.20, market_away: 8.00, danger_score: 0.0,
-            state: &state_reg, ms_since_goal: 0, in_running: true }, &cfg);
         let q_et = compute_quote(&QuoteContext { fair: &fv, market_home: 1.80,
             market_draw: 3.20, market_away: 8.00, danger_score: 0.0,
             state: &state_et, ms_since_goal: 0, in_running: true }, &cfg);
-        // ET base mult (1.5) > regular non-endgame (1.0) → wider spread
-        assert!(q_et.half_spread > q_reg.half_spread,
-            "ET={:.4} should exceed regular={:.4}", q_et.half_spread, q_reg.half_spread);
+        assert!(q_et.skip, "no quoting in extra time — 1X2/OU already resolved");
     }
 }
