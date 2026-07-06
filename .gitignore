@@ -8,3 +8,5 @@ crates/bot/static/
 .playwright-mcp/
 PROJEKT.md
 MATEMATYKA.md
+docs/superpowers/specs/
+scripts/analysis/output/
