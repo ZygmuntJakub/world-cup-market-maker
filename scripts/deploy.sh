@@ -84,6 +84,11 @@ Wants=network-online.target
 Type=simple
 User=root
 WorkingDirectory=/root/world_cup
+# Any restart (crash, reboot, watchdog) must land in a fully rebuilt, correct
+# state rather than resuming from stale offsets — capital/history are derived
+# purely from replayed events and are silently wrong if resume skips past
+# already-finalized matches. A clean rebuild is fast enough to always prefer.
+ExecStartPre=/usr/bin/rm -f /root/world_cup/recordings/.tail-state.json /root/world_cup/recordings/.match-state.json
 ExecStart=/root/world_cup/target/release/bot --tail /root/world_cup/recordings --config /root/world_cup/config.toml
 Restart=on-failure
 RestartSec=10
