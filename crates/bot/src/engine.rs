@@ -181,6 +181,12 @@ const SHOCK_MAX_PM_SPREAD: f64 = 0.05;
 /// quote change would (correctly) halt the notary on a forked chain.
 const VENUE_SHOCK_ACTIVE_FROM_MS: u64 = 1_783_706_400_000;
 
+/// Era gate for the extreme-probability quote band (see quoting.rs):
+/// 2026-07-10 20:00:00 UTC. Same discipline as the venue-shock gate — the
+/// restated v2 chain covers history rebuilt *without* the band, so the band
+/// must not reshape pre-activation fills.
+const QUOTE_BAND_ACTIVE_FROM_MS: u64 = 1_783_713_600_000;
+
 /// Largest per-leg absolute difference between two probability triples.
 fn max_leg_move(a: &[f64; 3], b: &[f64; 3]) -> f64 {
     a.iter().zip(b.iter()).map(|(x, y)| (x - y).abs()).fold(0.0, f64::max)
@@ -456,6 +462,7 @@ impl Engine {
             ms_since_goal,
             in_running: fx.in_running,
             venue_shock,
+            band_active: now >= QUOTE_BAND_ACTIVE_FROM_MS,
         };
         let quote = quoting::compute_quote(&ctx, cfg);
 

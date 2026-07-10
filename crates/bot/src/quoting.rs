@@ -95,7 +95,18 @@ pub struct QuoteContext<'a> {
     /// 1.0 normally; the configured shock multiplier while a venue shock is
     /// active. Computed by the engine (it owns the PM/fair history).
     pub venue_shock:   f64,
+    /// Whether the extreme-probability quote band applies (era-gated by the
+    /// engine — see `QUOTE_BAND_ACTIVE_FROM_MS`).
+    pub band_active:   bool,
 }
+
+/// No market is offered on a leg whose fair probability sits outside this
+/// band. Beyond it the payout asymmetry (20×+) turns the book into a
+/// lottery-ticket collector: the risk gate naturally accepts capped-loss
+/// longs on long-shot legs and rejects the shorts, so random flow feeds us
+/// miracle bets — two stoppage-time comebacks dominated the whole restated
+/// equity curve. An MM's income should be the spread, not the tails.
+const QUOTE_BAND: (f64, f64) = (0.05, 0.95);
 
 // ── Public API ────────────────────────────────────────────────────────────────
 
@@ -118,12 +129,22 @@ pub fn compute_quote(ctx: &QuoteContext, cfg: &QuotingConfig) -> MarketQuote {
 
     // Center all quotes on our fair value: bid < fair < ask.
     // The divergence multiplier already widens spread when we differ from market.
+    let leg = |fair: f64| {
+        if ctx.band_active && !(QUOTE_BAND.0..=QUOTE_BAND.1).contains(&fair) {
+            // No market on this leg — the zeroed quote is the "not offered"
+            // sentinel the taker (and dashboard) already understand.
+            LegQuote { fair_prob: fair, mid_prob: 0.0, bid_prob: 0.0,
+                       ask_prob: 0.0, bid_odds: 0.0, ask_odds: 0.0 }
+        } else {
+            LegQuote::build(fair, fair, half_spread)
+        }
+    };
     MarketQuote {
-        home:     LegQuote::build(ctx.fair.home_win,  ctx.fair.home_win,  half_spread),
-        draw:     LegQuote::build(ctx.fair.draw,      ctx.fair.draw,      half_spread),
-        away:     LegQuote::build(ctx.fair.away_win,  ctx.fair.away_win,  half_spread),
-        over_25:  LegQuote::build(ctx.fair.over_25,   ctx.fair.over_25,   half_spread),
-        under_25: LegQuote::build(ctx.fair.under_25,  ctx.fair.under_25,  half_spread),
+        home:     leg(ctx.fair.home_win),
+        draw:     leg(ctx.fair.draw),
+        away:     leg(ctx.fair.away_win),
+        over_25:  leg(ctx.fair.over_25),
+        under_25: leg(ctx.fair.under_25),
         half_spread,
         multipliers: mults,
         skip: false,
@@ -230,7 +251,7 @@ mod tests {
         let fv = fair_60_30_10();
         let state = state_regular_60();
         let ctx = QuoteContext { fair: &fv, market_home: 1.80, market_draw: 3.20,
-            market_away: 8.00, danger_score: 0.0, state: &state, ms_since_goal: 0, in_running: true, venue_shock: 1.0 };
+            market_away: 8.00, danger_score: 0.0, state: &state, ms_since_goal: 0, in_running: true, venue_shock: 1.0, band_active: false };
         let q = compute_quote(&ctx, &test_cfg());
         assert!(!q.skip);
         assert!(q.home.bid_prob  < fv.home_win, "bid should be below fair");
@@ -244,7 +265,7 @@ mod tests {
         let fv = fair_60_30_10();
         let state = state_regular_60();
         let ctx_calm = QuoteContext { fair: &fv, market_home: 1.80, market_draw: 3.20,
-            market_away: 8.00, danger_score: 0.0, state: &state, ms_since_goal: 0, in_running: true, venue_shock: 1.0 };
+            market_away: 8.00, danger_score: 0.0, state: &state, ms_since_goal: 0, in_running: true, venue_shock: 1.0, band_active: false };
         let ctx_hot  = QuoteContext { danger_score: 80.0, ..ctx_calm };
         let q_calm = compute_quote(&ctx_calm, &test_cfg());
         let q_hot  = compute_quote(&ctx_hot,  &test_cfg());
@@ -257,7 +278,7 @@ mod tests {
         let fv = fair_60_30_10();
         let state = state_regular_60();
         let ctx_base      = QuoteContext { fair: &fv, market_home: 1.80, market_draw: 3.20,
-            market_away: 8.00, danger_score: 0.0, state: &state, ms_since_goal: 0, in_running: true, venue_shock: 1.0 };
+            market_away: 8.00, danger_score: 0.0, state: &state, ms_since_goal: 0, in_running: true, venue_shock: 1.0, band_active: false };
         let ctx_post_goal = QuoteContext { ms_since_goal: 30_000, ..ctx_base }; // 30s after goal
         let q_base      = compute_quote(&ctx_base,      &test_cfg());
         let q_post_goal = compute_quote(&ctx_post_goal, &test_cfg());
@@ -273,10 +294,10 @@ mod tests {
         let state_endgame = MatchState { clock_seconds: 87 * 60, phase: MatchPhase::Regular, ..Default::default() };
         let q_normal  = compute_quote(&QuoteContext { fair: &fv, market_home: 1.80,
             market_draw: 3.20, market_away: 8.00, danger_score: 0.0,
-            state: &state_normal, ms_since_goal: 0, in_running: true, venue_shock: 1.0 }, &cfg);
+            state: &state_normal, ms_since_goal: 0, in_running: true, venue_shock: 1.0, band_active: false }, &cfg);
         let q_endgame = compute_quote(&QuoteContext { fair: &fv, market_home: 1.80,
             market_draw: 3.20, market_away: 8.00, danger_score: 0.0,
-            state: &state_endgame, ms_since_goal: 0, in_running: true, venue_shock: 1.0 }, &cfg);
+            state: &state_endgame, ms_since_goal: 0, in_running: true, venue_shock: 1.0, band_active: false }, &cfg);
         assert!(q_endgame.half_spread > q_normal.half_spread);
     }
 
@@ -285,7 +306,7 @@ mod tests {
         let fv = fair_60_30_10();
         let state = MatchState { phase: MatchPhase::Penalties, ..Default::default() };
         let ctx = QuoteContext { fair: &fv, market_home: 2.0, market_draw: 3.0,
-            market_away: 2.0, danger_score: 0.0, state: &state, ms_since_goal: 0, in_running: true, venue_shock: 1.0 };
+            market_away: 2.0, danger_score: 0.0, state: &state, ms_since_goal: 0, in_running: true, venue_shock: 1.0, band_active: false };
         let q = compute_quote(&ctx, &test_cfg());
         assert!(q.skip, "should not quote during penalties");
     }
@@ -296,12 +317,34 @@ mod tests {
         let state = state_regular_60();
         // Market implies home ~0.45 → divergence 0.15 > threshold 0.05
         let ctx = QuoteContext { fair: &fv, market_home: 2.20, market_draw: 3.20,
-            market_away: 8.00, danger_score: 0.0, state: &state, ms_since_goal: 0, in_running: true, venue_shock: 1.0 };
+            market_away: 8.00, danger_score: 0.0, state: &state, ms_since_goal: 0, in_running: true, venue_shock: 1.0, band_active: false };
         let ctx_aligned = QuoteContext { market_home: 1.67, ..ctx }; // ~0.60 implied
         let q_div     = compute_quote(&ctx,         &test_cfg());
         let q_aligned = compute_quote(&ctx_aligned, &test_cfg());
         assert!(q_div.multipliers.divergence > 1.0, "should trigger divergence mult");
         assert!(q_div.half_spread > q_aligned.half_spread);
+    }
+
+    #[test]
+    fn test_band_withdraws_extreme_legs_but_only_when_active() {
+        // Away fair = 0.02 (odds 50×): with the band active that leg gets
+        // no market, while mid-band legs quote normally. With the band
+        // inactive (pre-activation history) everything quotes as before.
+        let fv = FairValue { home_win: 0.68, draw: 0.30, away_win: 0.02,
+                             over_25: 0.55, under_25: 0.45, lambda_home: 1.5, lambda_away: 0.4 };
+        let state = state_regular_60();
+        let ctx = QuoteContext { fair: &fv, market_home: 1.45, market_draw: 3.40,
+            market_away: 40.0, danger_score: 0.0, state: &state, ms_since_goal: 0,
+            in_running: true, venue_shock: 1.0, band_active: true };
+        let q = compute_quote(&ctx, &test_cfg());
+        assert!(q.away.bid_prob == 0.0 && q.away.ask_prob == 0.0,
+            "2% leg must not be offered while the band is active");
+        assert!(q.home.bid_prob > 0.0, "mid-band legs must quote normally");
+
+        let ctx_legacy = QuoteContext { band_active: false, ..ctx };
+        let q = compute_quote(&ctx_legacy, &test_cfg());
+        assert!(q.away.bid_prob > 0.0,
+            "pre-activation history must keep quoting extremes (era gate)");
     }
 
     #[test]
@@ -313,7 +356,7 @@ mod tests {
         let state_et  = MatchState { clock_seconds: 95 * 60, phase: MatchPhase::ExtraTime, ..Default::default() };
         let q_et = compute_quote(&QuoteContext { fair: &fv, market_home: 1.80,
             market_draw: 3.20, market_away: 8.00, danger_score: 0.0,
-            state: &state_et, ms_since_goal: 0, in_running: true, venue_shock: 1.0 }, &cfg);
+            state: &state_et, ms_since_goal: 0, in_running: true, venue_shock: 1.0, band_active: false }, &cfg);
         assert!(q_et.skip, "no quoting in extra time — 1X2/OU already resolved");
     }
 }

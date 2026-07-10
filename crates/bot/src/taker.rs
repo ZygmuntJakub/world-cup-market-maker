@@ -41,6 +41,11 @@ impl Taker {
 
         let leg = *ALL_LEGS.choose(&mut self.rng).expect("ALL_LEGS is non-empty");
         let leg_quote = leg_quote(quote, leg);
+        // A zeroed quote means no market is offered on this leg (extreme-
+        // probability band) — nothing to hit.
+        if leg_quote.bid_prob <= 0.0 || leg_quote.ask_prob <= 0.0 {
+            return None;
+        }
 
         // Taker buys → hits our ask, we go Short (lay).
         // Taker sells → hits our bid, we go Long (back).
