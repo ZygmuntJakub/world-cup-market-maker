@@ -13,7 +13,7 @@ echo "==> Building dashboard locally (VPS has no node)..."
 echo "==> Syncing source to $VPS..."
 rsync -avz --progress \
   --exclude="target/" \
-  --exclude="recordings/*.ndjson" \
+  --exclude="recordings/" \
   --exclude=".git/" \
   --exclude="scripts/node_modules/" \
   --exclude="scripts/txline-tokens.toml" \
