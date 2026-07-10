@@ -2,36 +2,40 @@
 
 The video is the single heaviest-weighted deliverable ("evaluated heavily based on the demo video" — absolute requirement to pass screening). Judges watch it after the tournament ends, so the replay segment carries the proof that the system works.
 
-**Recording setup:** 1080p screen capture + voiceover. Have three things ready before recording:
+**Recording setup:** 1080p screen capture + voiceover. Have four things ready before recording:
 1. Browser tab: live dashboard `http://144.91.101.159:3000/`
-2. Terminal, repo root, ready to run:
+2. Browser tab: Solana explorer, pre-opened on one of the notary memos
+   (click "⛓ notarized" in the settled-matches table → explorer devnet view)
+3. Terminal, repo root, ready to run:
    `cargo run --release -p bot -- --replay recordings/18172280_Netherlands_vs_Morocco.ndjson --replay-speed 100 --skip-prematch`
    (measured: the full 120'+pens match takes ~5.7 min at 60×, so 100× ≈ 3.5 min — rehearse once)
-3. Browser tab: `http://localhost:3000/` (dashboard over the replay)
+4. Browser tab: `http://localhost:3000/` (dashboard over the replay)
 
 ---
 
-## 0:00–0:35 — The problem (over the live dashboard)
+## 0:00–0:30 — The problem (over the live dashboard)
 
 > "Bookmakers pull their markets the moment a match gets dangerous — right when traders most want a price. This is an autonomous in-play market maker built on TxLINE's live World Cup feeds. It never pulls its market: it prices every outcome itself, quotes a two-sided spread that widens with match volatility, and manages its own risk. No human input after launch."
 
 Point at: several concurrent fixtures, bid/ask on all five legs, the portfolio bar.
 
-## 0:35–1:20 — Live, since the group stage (still on VPS dashboard)
+## 0:30–1:30 — A track record you don't have to trust (still on VPS dashboard)
 
-> "It's been running unattended on this server since the group stage — it has priced every World Cup match so far, live off TxLINE's SSE odds and scores streams. This is its track record: capital over every settled match."
+> "It's been running unattended on this server since the group stage — every World Cup match, live off TxLINE's SSE streams. This is its track record: capital over every settled match. And the premise of this project is that an autonomous agent is only as good as its accountability — so nothing here asks for your trust."
 
-Point at the **equity curve**, then scroll to the **settled-matches table**:
+Scroll to the **settled-matches table**:
 
-> "And you don't have to trust these numbers. Every green check means the final score was verified against the Merkle root TxODDS anchors on Solana — the bot fetches a proof and runs the deployed oracle program as a read-only simulation. No wallet, no fees. Our P&L is cryptographically auditable by anyone with an RPC endpoint."
+> "Two proofs per match. The green check: the final score was verified against the Merkle root TxODDS anchors on Solana — the bot fetches a proof and runs the deployed oracle program as a read-only simulation, no wallet, no fees. And the chain link: after every settlement the bot notarizes its own result on-chain — a Memo transaction carrying a chained hash of its entire history."
 
-Hover a card's "✓ score verified on Solana · slot N" badge.
+Click a "⛓ notarized" link → the pre-opened explorer tab:
 
-## 1:20–3:40 — Replay a knockout thriller (the core segment)
+> "Here's one on devnet. Fixture, final score, P&L, and the chain hash — each memo commits to everything before it, so this track record can't be quietly rewritten. The bot's memory of what it published *is* the blockchain: restart it from zero and it reads its own memos back before adding new ones."
+
+## 1:30–3:30 — Replay a knockout thriller (the core segment)
 
 Start the replay command; switch to the localhost dashboard.
 
-> "Everything in the engine is keyed to TxLINE event timestamps — never the wall clock — so a recorded match replays through the identical code path and reproduces the exact same quotes and trades. This is Netherlands–Morocco, round of 32, at 40× speed."
+> "Everything in the engine is keyed to TxLINE event timestamps — never the wall clock — so a recorded match replays through the identical code path and reproduces the exact same quotes and trades. This is Netherlands–Morocco, round of 32, at 100× speed."
 
 Narrate as it plays (watch for these beats):
 - **Kickoff:** "Pre-match, TxLINE flags odds as not in-running — the bot refuses to quote until the match is actually live."
@@ -42,17 +46,23 @@ Narrate as it plays (watch for these beats):
 - **Final whistle:** "Match finalised — the book settles at the official result, including the shootout, and realized P&L lands in the portfolio."
 - **~10s later:** "And there's the audit: the green badge — this settlement was just verified against the on-chain Merkle root, at that Solana slot."
 
-## 3:40–4:30 — How TxLINE powers it (README architecture diagram or code)
+(Note: the replay dashboard shows the *verification* badge but not a new notarization — the notary deliberately runs only on the production service, so demo replays can't spam the chain. If asked: that's a feature, mention it.)
 
-> "Two TxLINE SSE streams drive everything: consensus 1X2 odds, and the scores stream with clock, phase, and play-by-play actions. A Poisson goal model fits scoring rates against TxLINE's de-vigged consensus, then rescales them live by time and score state. Quoting is a chain of multipliers — entropy, danger, phase, divergence — all deterministic, all tested; 75 unit tests cover the math."
+## 3:30–4:20 — Honest data work (README / report plots)
 
-Show briefly: README pipeline diagram, `model.rs`/`quoting.rs` file tree, `cargo test` output.
+> "Two findings from running this for real. First: we benchmarked our fair value against Polymarket — a prediction market with real money — expecting to show a latency edge. We built the measurement instrument and got the opposite answer: the venue repriced before our pipeline on seven out of seven goals. The full markout study, code and plots, is in the repo — we publish the number, not the marketing claim."
 
-## 4:30–5:00 — Wrap
+Show: `scripts/analysis/output/markout-report-2026-07-07.md` rendered, scroll past the lead-lag table and a plot.
 
-> "Production-ready posture: systemd services, restart-safe state, a read-only REST API, and this dashboard served by the bot itself. Everything you saw is reproducible from the public repo — clone it, replay the recordings, get bit-for-bit the same quotes."
+> "Second: TxLINE's on-chain-anchored goal counters retain VAR-disallowed goals — we caught a match where the anchored counter said 2-2 but the official result was 2-1. The bot settles from the official score and treats the on-chain check as a feed-integrity audit. That distinction matters for anyone building settlement on this data — it's in our API feedback."
 
-End card: repo URL + live dashboard URL.
+## 4:20–5:00 — Wrap (back on live dashboard)
+
+> "One war story: mid-tournament, the SSE feed silently died for nineteen hours — established TCP, zero bytes. Two matches played entirely inside the gap. We recovered both final scores *from the proof endpoint itself* — the same Merkle infrastructure that audits our settlements doubled as disaster recovery, and the on-chain verifier confirmed the recovered results. That's what this architecture buys you."
+
+> "Production posture: systemd services, an SSE idle-timeout watchdog born from that incident, event-sourced state — every restart is a full deterministic rebuild — a read-only REST API, and this dashboard served by the bot itself. Everything you saw is reproducible from the public repo: clone it, replay the recordings, get bit-for-bit the same quotes — and the same notary chain."
+
+End card: repo URL + live dashboard URL + notary account on explorer.
 
 ---
 
@@ -71,15 +81,20 @@ beats (times approximate, gap-capping compresses quiet stretches):
 | ~2:40 | penalty shootout | quoting stops, O/U settled from score |
 | ~3:15 | `game_finalised` → book settles, realized P&L lands | settlement + capital update |
 
-The match settles slightly negative (−6.55 USDC) — use it: "a chaotic
-penalties match, and the risk gate capped the damage to single digits;
-across the tournament the portfolio is up ~800." Point at the VPS
-dashboard's aggregate P&L for the profitable big picture.
+This match settles negative — use it, don't hide it: "a chaotic
+penalties match, and the risk gate capped the damage; every one of
+these numbers, good or bad, is notarized on-chain." The honesty *is*
+the pitch — same stance as the published NO-GO markout study.
+(Re-measure the exact replay P&L in rehearsal — the engine has been
+recalibrated since the last measurement.)
 
 ## Pre-recording checklist
 
-- [ ] VPS dashboard shows finished matches with non-zero realized P&L and correct minutes/labels (deploy latest first)
-- [ ] Replay rehearsed once; know the timestamps of the goal and the finalisation
-- [ ] `cargo test` output fresh (75 passing) if showing it
+- [ ] VPS dashboard shows finished matches with correct minutes/labels and "⛓ notarized" links in the settled table (deploy latest first)
+- [ ] Notary chain complete: every settled match notarized (check `journalctl -u txline-bot | grep notarized` count vs table rows)
+- [ ] Explorer tab pre-loaded on a notary memo tx (devnet cluster!) — cold-loading it on camera is slow
+- [ ] Replay rehearsed once; know the timestamps of the goals and the finalisation; note the replay's settled P&L for the narration
+- [ ] `cargo test` output fresh (95 passing) if showing it
+- [ ] Markout report renders nicely (plots load) in whatever you'll show it in
 - [ ] Repo flipped public + README renders correctly BEFORE recording the end card
 - [ ] Mic check; kill notifications
