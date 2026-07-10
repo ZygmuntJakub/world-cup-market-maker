@@ -629,6 +629,63 @@ async fn run_live(cfg: Config) -> anyhow::Result<()> {
 
 // ── Record ────────────────────────────────────────────────────────────────────
 
+/// How long an SSE connection may sit idle before we treat it as dead and
+/// force a reconnect. A stalled connection can stay `ESTAB` at the TCP level
+/// while delivering nothing for hours, with no error and no clean EOF — seen
+/// live 2026-07-08 (~19h undetected, both odds and scores streams). Plain
+/// `.next()` never returns in that case, so a hard idle deadline is the only
+/// way to notice and recover.
+const SSE_IDLE_TIMEOUT_SECS: u64 = 60;
+
+/// Connects to one TxLINE SSE endpoint and forwards each event to `write`,
+/// reconnecting on connect error, clean stream end, read error, or idle
+/// timeout (see `SSE_IDLE_TIMEOUT_SECS`).
+async fn run_sse_loop<F: Fn(&'static str, String)>(
+    http: &reqwest::Client,
+    url: &str,
+    jwt: &str,
+    token: &str,
+    stream_name: &'static str,
+    write: &F,
+) {
+    loop {
+        match http.get(url)
+            .header("Authorization", format!("Bearer {jwt}"))
+            .header("X-Api-Token", token)
+            .header("Accept", "text/event-stream")
+            .header("Cache-Control", "no-cache")
+            .send().await
+        {
+            Err(e) => {
+                tracing::error!("{stream_name} connect: {e}");
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            }
+            Ok(resp) => {
+                let mut sse = resp.bytes_stream().eventsource();
+                loop {
+                    let next = tokio::time::timeout(
+                        std::time::Duration::from_secs(SSE_IDLE_TIMEOUT_SECS),
+                        sse.next(),
+                    ).await;
+                    match next {
+                        Ok(Some(Ok(e))) if !e.data.is_empty() && e.data != ":" => write(stream_name, e.data),
+                        Ok(Some(Err(e))) => { tracing::warn!("{stream_name} SSE: {e}"); break; }
+                        Ok(None) => break, // clean stream end
+                        Ok(_) => {}
+                        Err(_) => {
+                            tracing::warn!(
+                                "{stream_name} SSE: no data for {SSE_IDLE_TIMEOUT_SECS}s — reconnecting"
+                            );
+                            break;
+                        }
+                    }
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            }
+        }
+    }
+}
+
 async fn run_record(dir: &str, cfg: Config) -> anyhow::Result<()> {
     std::fs::create_dir_all(dir)?;
 
@@ -725,62 +782,16 @@ async fn run_record(dir: &str, cfg: Config) -> anyhow::Result<()> {
         let token = token.clone();
         let write = write_event.clone();
         tokio::spawn(async move {
-            loop {
-                match http.get(format!("{base}/api/odds/stream"))
-                    .header("Authorization", format!("Bearer {jwt}"))
-                    .header("X-Api-Token", &token)
-                    .header("Accept", "text/event-stream")
-                    .header("Cache-Control", "no-cache")
-                    .send().await
-                {
-                    Err(e) => {
-                        tracing::error!("odds connect: {e}");
-                        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
-                    }
-                    Ok(resp) => {
-                        let mut sse = resp.bytes_stream().eventsource();
-                        while let Some(ev) = sse.next().await {
-                            match ev {
-                                Ok(e) if !e.data.is_empty() && e.data != ":" => write("odds", e.data),
-                                Err(e) => { tracing::warn!("odds SSE: {e}"); break; }
-                                _ => {}
-                            }
-                        }
-                        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-                    }
-                }
-            }
+            let url = format!("{base}/api/odds/stream");
+            run_sse_loop(&http, &url, &jwt, &token, "odds", write.as_ref()).await;
         })
     };
 
     let scores_task = {
         let write = write_event.clone();
         tokio::spawn(async move {
-            loop {
-                match http.get(format!("{base}/api/scores/stream"))
-                    .header("Authorization", format!("Bearer {jwt}"))
-                    .header("X-Api-Token", &token)
-                    .header("Accept", "text/event-stream")
-                    .header("Cache-Control", "no-cache")
-                    .send().await
-                {
-                    Err(e) => {
-                        tracing::error!("scores connect: {e}");
-                        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
-                    }
-                    Ok(resp) => {
-                        let mut sse = resp.bytes_stream().eventsource();
-                        while let Some(ev) = sse.next().await {
-                            match ev {
-                                Ok(e) if !e.data.is_empty() && e.data != ":" => write("scores", e.data),
-                                Err(e) => { tracing::warn!("scores SSE: {e}"); break; }
-                                _ => {}
-                            }
-                        }
-                        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-                    }
-                }
-            }
+            let url = format!("{base}/api/scores/stream");
+            run_sse_loop(&http, &url, &jwt, &token, "scores", write.as_ref()).await;
         })
     };
 
