@@ -14,6 +14,7 @@ const KIND_ICON: Record<TapeKind, string> = {
   settlement: '∑',
   verified: '✓',
   verify_failed: '⚠',
+  notarised: '⛓',
 }
 
 const KIND_CLASS: Partial<Record<TapeKind, string>> = {
@@ -25,6 +26,7 @@ const KIND_CLASS: Partial<Record<TapeKind, string>> = {
   verified: 'text-emerald-400',
   verify_failed: 'text-amber-400',
   finalised: 'text-neutral-200 font-semibold',
+  notarised: 'text-sky-400',
 }
 
 function TapeRow({ e }: { e: TapeEvent }) {

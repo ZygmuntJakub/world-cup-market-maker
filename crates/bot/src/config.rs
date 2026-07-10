@@ -75,6 +75,13 @@ pub struct SolanaConfig {
     /// but no signature. Default: TxODDS' oracle publisher.
     #[serde(default = "default_solana_fee_payer")]
     pub fee_payer: String,
+    /// Path to the notary keypair (Solana CLI JSON format). When set, the
+    /// bot autonomously notarizes its settlement track record on devnet
+    /// via Memo transactions — see `notary.rs`. Generated on first use;
+    /// the account must be funded (devnet airdrop) to pay memo fees.
+    /// Absent = notarization disabled.
+    #[serde(default)]
+    pub notary_keypair_path: Option<String>,
 }
 
 /// Read-only Polymarket price polling for the cross-venue divergence radar.
@@ -127,6 +134,7 @@ impl Default for SolanaConfig {
             rpc_urls: default_solana_rpc(),
             program_id: default_solana_program(),
             fee_payer: default_solana_fee_payer(),
+            notary_keypair_path: None,
         }
     }
 }

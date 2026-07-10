@@ -3,6 +3,7 @@ mod config;
 mod engine;
 mod error;
 mod model;
+mod notary;
 mod position;
 mod quoting;
 mod polymarket;
@@ -1007,6 +1008,9 @@ async fn run_tail(dir: &str, cfg: Config) -> anyhow::Result<()> {
         tokio::spawn(async move { spawn_api_server(state, port).await; });
     }
     spawn_settlement_verifier(engine.clone(), cfg.txline.clone(), cfg.solana.clone());
+    // Notarization runs only in tail mode — the production service. Replay
+    // must never publish memos for matches the chain already knows about.
+    notary::spawn_notary(engine.clone(), cfg.solana.clone());
     spawn_polymarket_poller(engine.clone(), meta.clone(), cfg.polymarket.clone());
 
     {

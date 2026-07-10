@@ -465,6 +465,9 @@ struct SettledMatchDto {
     realized_pnl_usdc: f64,
     capital_after_usdc: f64,
     timestamp_ms: u64,
+    /// Devnet tx signature of the track-record memo, once the notary
+    /// published it (see `notary.rs`).
+    notary_tx: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -494,6 +497,7 @@ fn tape_kind_str(kind: TapeKind) -> &'static str {
         TapeKind::Settlement => "settlement",
         TapeKind::Verified => "verified",
         TapeKind::VerifyFailed => "verify_failed",
+        TapeKind::Notarised => "notarised",
     }
 }
 
@@ -609,6 +613,7 @@ fn build_dashboard(engine: &Engine, labels: &SharedLabels) -> DashboardDto {
             realized_pnl_usdc: s.realized_pnl,
             capital_after_usdc: running,
             timestamp_ms: s.timestamp_ms,
+            notary_tx: engine.notarization(s.fixture_id).cloned(),
         }
     }).collect();
 

@@ -84,6 +84,7 @@ pub enum TapeKind {
     Settlement,
     Verified,
     VerifyFailed,
+    Notarised,
 }
 
 /// One entry on the global tape.
@@ -150,6 +151,9 @@ pub struct Engine {
     pending_verifications: Vec<SettlementToVerify>,
     /// Every settled match in order — the portfolio's equity curve.
     history: Vec<SettledMatch>,
+    /// fixture_id → devnet tx signature of the track-record memo, set by
+    /// the notary task once its memo lands (see `notary.rs`).
+    notarizations: HashMap<i64, String>,
     /// Match events interleaved with our fills, settlements, and audits.
     tape: std::collections::VecDeque<TapeEvent>,
     /// Bumped on every state change — cheap change detection for the SSE
@@ -166,6 +170,7 @@ impl Engine {
             risk_cfg,
             pending_verifications: Vec::new(),
             history: Vec::new(),
+            notarizations: HashMap::new(),
             tape: std::collections::VecDeque::new(),
             revision: 0,
         }
@@ -459,6 +464,27 @@ impl Engine {
                 });
             }
         }
+    }
+
+    /// Records the devnet memo that notarized this fixture's settlement and
+    /// puts it on the tape. Idempotent per fixture — the notary re-syncs
+    /// from the chain on restart and only reports each memo once.
+    pub fn set_notarization(&mut self, fixture_id: i64, tx_signature: String) {
+        self.revision += 1;
+        let (kind, detail) = crate::notary::tape_detail(&tx_signature);
+        self.notarizations.insert(fixture_id, tx_signature);
+        if let Some(fx) = self.fixtures.get(&fixture_id) {
+            let (minute, h, a) = (fx.match_state.minute(), fx.match_state.home_goals, fx.match_state.away_goals);
+            let ts = fx.last_event_ms;
+            self.push_tape(TapeEvent {
+                fixture_id, timestamp_ms: ts, minute,
+                home_goals: h, away_goals: a, kind, detail,
+            });
+        }
+    }
+
+    pub fn notarization(&self, fixture_id: i64) -> Option<&String> {
+        self.notarizations.get(&fixture_id)
     }
 
     /// Tape entries for one fixture, oldest first.

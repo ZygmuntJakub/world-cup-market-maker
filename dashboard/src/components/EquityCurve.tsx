@@ -154,6 +154,14 @@ export function SettledMatchesTable({ data }: { data: DashboardData }) {
                       <span className="text-amber-400" title={v.reason ?? undefined}>⚠ failed</span>
                     )}
                     {!v && <span className="text-neutral-600">—</span>}
+                    {m.notary_tx && (
+                      <a
+                        href={`https://explorer.solana.com/tx/${m.notary_tx}?cluster=devnet`}
+                        target="_blank" rel="noreferrer"
+                        className="ml-2 text-sky-400 hover:underline"
+                        title="Track-record memo on devnet — chained hash of the settlement history"
+                      >⛓ notarized</a>
+                    )}
                   </td>
                 </tr>
               )

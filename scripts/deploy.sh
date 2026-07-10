@@ -17,6 +17,7 @@ rsync -avz --progress \
   --exclude=".git/" \
   --exclude="scripts/node_modules/" \
   --exclude="scripts/txline-tokens.toml" \
+  --exclude="notary-keypair.json" \
   --exclude="dashboard/node_modules/" \
   /Users/jakubzygmunt/world_cup/ \
   "$VPS:$REMOTE_DIR/"

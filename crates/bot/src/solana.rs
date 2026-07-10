@@ -148,7 +148,7 @@ pub fn daily_scores_pda(epoch_day: u16, program_id: &[u8; 32]) -> Result<[u8; 32
     Err(BotError::Trading("no valid PDA bump found".into()))
 }
 
-fn decode_pubkey(s: &str) -> Result<[u8; 32], BotError> {
+pub(crate) fn decode_pubkey(s: &str) -> Result<[u8; 32], BotError> {
     let v = bs58::decode(s).into_vec()
         .map_err(|e| BotError::Trading(format!("bad base58 pubkey {s}: {e}")))?;
     v.try_into().map_err(|_| BotError::Trading(format!("pubkey {s} is not 32 bytes")))
@@ -156,7 +156,7 @@ fn decode_pubkey(s: &str) -> Result<[u8; 32], BotError> {
 
 // ── Transaction wire format (legacy message, unsigned) ──────────────────────
 
-fn put_compact_u16(out: &mut Vec<u8>, mut n: u16) {
+pub(crate) fn put_compact_u16(out: &mut Vec<u8>, mut n: u16) {
     loop {
         let mut byte = (n & 0x7f) as u8;
         n >>= 7;

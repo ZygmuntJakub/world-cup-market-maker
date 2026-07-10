@@ -47,6 +47,7 @@ export interface SpreadMultipliers {
 export type TapeKind =
   | 'goal' | 'card' | 'kickoff' | 'phase' | 'penalty' | 'finalised'
   | 'fill' | 'fill_rejected' | 'settlement' | 'verified' | 'verify_failed'
+  | 'notarised'
 
 export interface TapeEvent {
   fixture_id: number
@@ -86,6 +87,8 @@ export interface SettledMatch {
   realized_pnl_usdc: number
   capital_after_usdc: number
   timestamp_ms: number
+  /// Devnet tx signature of the track-record memo, once notarized.
+  notary_tx: string | null
 }
 
 export interface DashboardFixture {

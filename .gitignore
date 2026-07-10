@@ -1,5 +1,6 @@
 target/
 config.toml
+notary-keypair.json
 recordings/
 scripts/node_modules/
 scripts/txline-tokens.toml
