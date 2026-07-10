@@ -76,10 +76,33 @@ impl NotaryKey {
 
 // ── Settlement chain ──────────────────────────────────────────────────────────
 
-/// Domain-separated genesis so the chain can never collide with a bare
-/// SHA-256 of something else.
+/// Head of the superseded v1 chain (n=22, account Hn22mQ…), frozen forever.
+///
+/// v1 was notarized under a settlement-accounting bug: `LegBook` settled
+/// matched flow at a direction-pooled VWAP, destroying the spread income —
+/// every v1 P&L is systematically understated. The fix changes rebuilt
+/// history, and the notary's whole job is to make silent rewrites
+/// impossible — so the correction is itself an on-chain event: v2's genesis
+/// commits to the v1 head (below), and a plain-text restatement memo
+/// explains the reason. The v1 memos stay on the chain forever; anyone can
+/// still verify what we published before the correction, and why it moved.
+const V1_HEAD: &str = "df28b5629bc003a8eaf0df11abdbf663dd27cd37b27d238a8f920e4a18d31508";
+
+/// Domain-separated genesis, cryptographically linked to the v1 chain it
+/// supersedes — the restated record acknowledges its own history.
 fn genesis() -> [u8; 32] {
-    Sha256::digest(b"wcmm-notary-v1").into()
+    let mut h = Sha256::new();
+    h.update(b"wcmm-notary-v2:");
+    h.update(V1_HEAD.as_bytes());
+    h.finalize().into()
+}
+
+fn restatement_memo() -> String {
+    format!(
+        "wcmm v2 restatement supersedes_v1={V1_HEAD} reason=settlement accounting fix: \
+         direction-pooled VWAP settled matched flow to zero, destroying spread income; \
+         history restated deterministically from recordings under per-fill P&L"
+    )
 }
 
 /// One link: hash the previous link with the canonical encoding of one
@@ -111,7 +134,7 @@ fn notarized_history(engine: &Engine) -> Vec<SettledMatch> {
 
 fn memo_text(n: usize, m: &SettledMatch, chain: &[u8; 32]) -> String {
     format!(
-        "wcmm v1 n={n} fixture={} ft={}-{} result={:?} trades={} pnl={:+.2} capital={:.2} chain={}",
+        "wcmm v2 n={n} fixture={} ft={}-{} result={:?} trades={} pnl={:+.2} capital={:.2} chain={}",
         m.fixture_id, m.home_goals, m.away_goals, m.result,
         m.trades, m.realized_pnl, m.capital_after,
         hex(chain),
@@ -238,12 +261,13 @@ async fn last_notarized(
         serde_json::json!([pubkey_b58, { "limit": 50 }])).await?;
     let entries = result.as_array()
         .ok_or_else(|| BotError::Trading("getSignaturesForAddress: not an array".into()))?;
-    // Newest first; skip failed txs and non-notary memos.
+    // Newest first; skip failed txs, non-notary memos, and superseded v1
+    // entries (they stay on-chain as the pre-restatement record).
     for e in entries {
         if !e["err"].is_null() { continue; }
         let Some(memo) = e["memo"].as_str() else { continue };
         // RPC prefixes memos with "[len] "
-        let Some(idx) = memo.find("wcmm v1 ") else { continue };
+        let Some(idx) = memo.find("wcmm v2 ") else { continue };
         if let Some((n, chain)) = parse_memo(&memo[idx..]) {
             return Ok((n, chain));
         }
@@ -290,6 +314,9 @@ pub fn spawn_notary(engine: Arc<RwLock<Engine>>, cfg: SolanaConfig) {
         // How many settlements the chain already knows about. Synced from
         // the chain itself on the first successful tick.
         let mut done: Option<usize> = None;
+        // Whether the v2 restatement preamble is already on-chain — implied
+        // by any existing v2 entry, otherwise published before entry n=1.
+        let mut restated = false;
         let mut ticker = tokio::time::interval(std::time::Duration::from_secs(NOTARY_POLL_SECS));
 
         loop {
@@ -337,6 +364,9 @@ pub fn spawn_notary(engine: Arc<RwLock<Engine>>, cfg: SolanaConfig) {
                             Ok(l) => tracing::info!("Notary balance: {} SOL", l as f64 / 1e9),
                             Err(e) => tracing::debug!("notary balance check failed: {e}"),
                         }
+                        if n > 0 {
+                            restated = true; // v2 entries exist — preamble already published
+                        }
                         done = Some(n);
                     }
                     Err(e) => {
@@ -350,6 +380,26 @@ pub fn spawn_notary(engine: Arc<RwLock<Engine>>, cfg: SolanaConfig) {
             let history = notarized_history(&engine.read().unwrap());
             if history.len() <= n_done {
                 continue;
+            }
+
+            // The restatement preamble precedes entry n=1: a plain-text memo
+            // naming the superseded v1 head and the reason, so the explorer
+            // reads as "correction declared, then the restated record".
+            if n_done == 0 && !restated {
+                match with_rpc_fallback(&cfg, |rpc| {
+                    let key = &key;
+                    let http = &http;
+                    async move { send_memo(http, &rpc, key, &restatement_memo()).await }
+                }).await {
+                    Ok(sig) => {
+                        tracing::info!("Notary v2 restatement published (tx {sig})");
+                        restated = true;
+                    }
+                    Err(e) => {
+                        tracing::warn!("Notary restatement failed (will retry next tick): {e}");
+                        continue;
+                    }
+                }
             }
 
             // Recompute the chain from genesis (cheap: tens of entries),
@@ -430,6 +480,30 @@ mod tests {
     }
 
     #[test]
+    fn test_v2_genesis_commits_to_v1_head() {
+        // The restated chain must be domain-separated from v1 AND derived
+        // from the superseded head — moving V1_HEAD moves every v2 hash.
+        let v1_genesis: [u8; 32] = Sha256::digest(b"wcmm-notary-v1").into();
+        assert_ne!(genesis(), v1_genesis);
+        let expected: [u8; 32] = {
+            let mut h = Sha256::new();
+            h.update(b"wcmm-notary-v2:");
+            h.update(V1_HEAD.as_bytes());
+            h.finalize().into()
+        };
+        assert_eq!(genesis(), expected);
+    }
+
+    #[test]
+    fn test_restatement_memo_names_superseded_head_and_parses_as_no_entry() {
+        let memo = restatement_memo();
+        assert!(memo.contains(V1_HEAD));
+        assert!(memo.starts_with("wcmm v2 restatement"));
+        assert!(parse_memo(&memo).is_none(),
+            "restatement memo must not parse as a chain entry (no n=/chain=)");
+    }
+
+    #[test]
     fn test_memo_round_trips_through_parser() {
         let m = settled(18202701, 1783455310988, -22.59);
         let h = chain_step(&genesis(), &m);
@@ -447,7 +521,7 @@ mod tests {
         let key = NotaryKey::load_or_generate(dir.to_str().unwrap()).unwrap();
 
         let blockhash = [7u8; 32];
-        let tx = build_memo_tx(&key, &blockhash, "wcmm v1 n=1 test");
+        let tx = build_memo_tx(&key, &blockhash, "wcmm v2 n=1 test");
         // wire: compact-u16 sig count (1 byte for count=1) ‖ 64-byte sig ‖ message
         assert_eq!(tx[0], 1);
         let sig = ed25519_dalek::Signature::from_bytes(tx[1..65].try_into().unwrap());
