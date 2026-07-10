@@ -10,4 +10,5 @@ crates/bot/static/
 PROJEKT.md
 MATEMATYKA.md
 docs/superpowers/specs/
-scripts/analysis/output/
+scripts/analysis/__pycache__/
+scripts/analysis/output/dashboard-data-cache.json
