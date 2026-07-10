@@ -207,8 +207,11 @@ async fn send_memo(
     let blockhash = latest_blockhash(http, rpc_url).await?;
     let tx = build_memo_tx(key, &blockhash, memo);
     let tx_b64 = base64::engine::general_purpose::STANDARD.encode(&tx);
+    // preflightCommitment must match the blockhash's commitment — the
+    // default (finalized) rejects a confirmed-but-not-finalized blockhash
+    // with BlockhashNotFound.
     let result = rpc_call(http, rpc_url, "sendTransaction",
-        serde_json::json!([tx_b64, { "encoding": "base64" }])).await?;
+        serde_json::json!([tx_b64, { "encoding": "base64", "preflightCommitment": "confirmed" }])).await?;
     result.as_str()
         .map(str::to_string)
         .ok_or_else(|| BotError::Trading("sendTransaction returned no signature".into()))
