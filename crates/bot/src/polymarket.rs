@@ -19,22 +19,54 @@ use crate::error::BotError;
 /// friendly participant TxLINE carries). Keyed by TxLINE participant name.
 fn fifa_code(team: &str) -> Option<&'static str> {
     Some(match team {
-        "Algeria" => "alg", "Argentina" => "arg", "Australia" => "aus",
-        "Austria" => "aut", "Belgium" => "bel", "Bolivia" => "bol",
-        "Bosnia & Herzegovina" => "bih", "Brazil" => "bra", "Canada" => "can",
-        "Cape Verde" => "cpv", "Chile" => "chi", "Colombia" => "col",
-        "Congo DR" => "cod", "Costa Rica" => "crc", "Croatia" => "cro",
-        "Curacao" => "cuw", "Czechia" => "cze", "Ecuador" => "ecu",
-        "Egypt" => "egy", "England" => "eng", "France" => "fra",
-        "Germany" => "ger", "Ghana" => "gha", "Haiti" => "hai",
-        "Iran" => "irn", "Italy" => "ita", "Ivory Coast" => "civ",
-        "Japan" => "jpn", "Jordan" => "jor", "Mexico" => "mex",
-        "Morocco" => "mar", "Netherlands" => "ned", "New Zealand" => "nzl",
-        "Norway" => "nor", "Panama" => "pan", "Paraguay" => "par",
-        "Portugal" => "por", "Qatar" => "qat", "Saudi Arabia" => "ksa",
-        "Scotland" => "sco", "Senegal" => "sen", "South Africa" => "rsa",
-        "South Korea" => "kor", "Spain" => "esp", "Switzerland" => "sui",
-        "Tunisia" => "tun", "USA" => "usa", "Uruguay" => "uru",
+        "Algeria" => "alg",
+        "Argentina" => "arg",
+        "Australia" => "aus",
+        "Austria" => "aut",
+        "Belgium" => "bel",
+        "Bolivia" => "bol",
+        "Bosnia & Herzegovina" => "bih",
+        "Brazil" => "bra",
+        "Canada" => "can",
+        "Cape Verde" => "cpv",
+        "Chile" => "chi",
+        "Colombia" => "col",
+        "Congo DR" => "cod",
+        "Costa Rica" => "crc",
+        "Croatia" => "cro",
+        "Curacao" => "cuw",
+        "Czechia" => "cze",
+        "Ecuador" => "ecu",
+        "Egypt" => "egy",
+        "England" => "eng",
+        "France" => "fra",
+        "Germany" => "ger",
+        "Ghana" => "gha",
+        "Haiti" => "hai",
+        "Iran" => "irn",
+        "Italy" => "ita",
+        "Ivory Coast" => "civ",
+        "Japan" => "jpn",
+        "Jordan" => "jor",
+        "Mexico" => "mex",
+        "Morocco" => "mar",
+        "Netherlands" => "ned",
+        "New Zealand" => "nzl",
+        "Norway" => "nor",
+        "Panama" => "pan",
+        "Paraguay" => "par",
+        "Portugal" => "por",
+        "Qatar" => "qat",
+        "Saudi Arabia" => "ksa",
+        "Scotland" => "sco",
+        "Senegal" => "sen",
+        "South Africa" => "rsa",
+        "South Korea" => "kor",
+        "Spain" => "esp",
+        "Switzerland" => "sui",
+        "Tunisia" => "tun",
+        "USA" => "usa",
+        "Uruguay" => "uru",
         "Uzbekistan" => "uzb",
         _ => return None,
     })
@@ -81,26 +113,49 @@ fn civil_date(ts_ms: i64) -> (i64, usize, i64) {
     loop {
         let leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
         let len = if leap { 366 } else { 365 };
-        if rem < len { break; }
+        if rem < len {
+            break;
+        }
         rem -= len;
         y += 1;
     }
     let leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
-    let months = [31, if leap {29} else {28}, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+    let months = [
+        31,
+        if leap { 29 } else { 28 },
+        31,
+        30,
+        31,
+        30,
+        31,
+        31,
+        30,
+        31,
+        30,
+        31,
+    ];
     let mut m = 0usize;
-    while rem >= months[m] { rem -= months[m]; m += 1; }
+    while rem >= months[m] {
+        rem -= months[m];
+        m += 1;
+    }
     (y, m + 1, rem + 1)
 }
 
 /// Candidate event slugs for a fixture. A kickoff near midnight UTC can put
 /// the slug's date a day off from the fixture's own — try the ±1 window.
 pub fn slug_candidates(home: &str, away: &str, start_ms: i64) -> Vec<String> {
-    let (Some(h), Some(a)) = (fifa_code(home), fifa_code(away)) else { return Vec::new() };
+    let (Some(h), Some(a)) = (fifa_code(home), fifa_code(away)) else {
+        return Vec::new();
+    };
     let day = 86_400_000i64;
-    [start_ms, start_ms - day, start_ms + day].iter().map(|ts| {
-        let (y, m, d) = civil_date(*ts);
-        format!("fifwc-{h}-{a}-{y:04}-{m:02}-{d:02}")
-    }).collect()
+    [start_ms, start_ms - day, start_ms + day]
+        .iter()
+        .map(|ts| {
+            let (y, m, d) = civil_date(*ts);
+            format!("fifwc-{h}-{a}-{y:04}-{m:02}-{d:02}")
+        })
+        .collect()
 }
 
 #[derive(Deserialize)]
@@ -131,18 +186,30 @@ pub async fn resolve_market(
 ) -> Result<Option<PolyMarketRef>, BotError> {
     for slug in slug_candidates(home, away, start_ms) {
         let url = format!("{gamma_url}/events?slug={slug}");
-        let events: Vec<GammaEvent> = http.get(&url)
-            .send().await.map_err(|e| BotError::Trading(format!("gamma: {e}")))?
-            .json().await.map_err(|e| BotError::Trading(format!("gamma parse: {e}")))?;
-        let Some(event) = events.into_iter().next() else { continue };
+        let events: Vec<GammaEvent> = http
+            .get(&url)
+            .send()
+            .await
+            .map_err(|e| BotError::Trading(format!("gamma: {e}")))?
+            .error_for_status()
+            .map_err(|e| BotError::Trading(format!("gamma status: {e}")))?
+            .json()
+            .await
+            .map_err(|e| BotError::Trading(format!("gamma parse: {e}")))?;
+        let Some(event) = events.into_iter().next() else {
+            continue;
+        };
 
         let mut home_token = None;
         let mut draw_token = None;
         let mut away_token = None;
         for m in &event.markets {
-            if m.closed { continue; }
+            if m.closed {
+                continue;
+            }
             let yes = serde_json::from_str::<Vec<String>>(&m.clob_token_ids)
-                .ok().and_then(|t| t.into_iter().next());
+                .ok()
+                .and_then(|t| t.into_iter().next());
             let Some(yes) = yes else { continue };
             let q = m.question.to_lowercase();
             if q.contains("draw") {
@@ -171,11 +238,29 @@ struct MidResponse {
 }
 
 async fn fetch_mid(http: &reqwest::Client, clob_url: &str, token: &str) -> Result<f64, BotError> {
-    let url = format!("{clob_url}/midpoint?token_id={token}");
-    let resp: MidResponse = http.get(&url)
-        .send().await.map_err(|e| BotError::Trading(format!("clob: {e}")))?
-        .json().await.map_err(|e| BotError::Trading(format!("clob parse: {e}")))?;
-    resp.mid.parse::<f64>().map_err(|e| BotError::Trading(format!("bad mid: {e}")))
+    let url = format!("{clob_url}/midpoint");
+    let resp: MidResponse = http
+        .get(&url)
+        .query(&[("token_id", token)])
+        .send()
+        .await
+        .map_err(|e| BotError::Trading(format!("clob: {e}")))?
+        .error_for_status()
+        .map_err(|e| BotError::Trading(format!("clob status: {e}")))?
+        .json()
+        .await
+        .map_err(|e| BotError::Trading(format!("clob parse: {e}")))?;
+    parse_probability(&resp.mid, "mid")
+}
+
+fn parse_probability(value: &str, field: &str) -> Result<f64, BotError> {
+    let value = value
+        .parse::<f64>()
+        .map_err(|e| BotError::Trading(format!("bad {field}: {e}")))?;
+    if !value.is_finite() || !(0.0..=1.0).contains(&value) {
+        return Err(BotError::Trading(format!("bad {field}: {value}")));
+    }
+    Ok(value)
 }
 
 #[derive(Deserialize)]
@@ -195,8 +280,13 @@ struct BookLevel {
 /// Best level of a side, chosen by price (no ordering assumption): highest
 /// bid, lowest ask.
 fn best_level(levels: &[BookLevel], want_max: bool) -> Option<(f64, f64)> {
-    levels.iter()
-        .filter_map(|l| Some((l.price.parse::<f64>().ok()?, l.size.parse::<f64>().ok()?)))
+    levels
+        .iter()
+        .filter_map(|l| {
+            let price = parse_probability(&l.price, "book price").ok()?;
+            let size = l.size.parse::<f64>().ok()?;
+            (size.is_finite() && size > 0.0).then_some((price, size))
+        })
         .fold(None, |best: Option<(f64, f64)>, cur| match best {
             None => Some(cur),
             Some(b) if (want_max && cur.0 > b.0) || (!want_max && cur.0 < b.0) => Some(cur),
@@ -212,18 +302,34 @@ async fn fetch_leg(
     clob_url: &str,
     token: &str,
 ) -> Result<(f64, Option<TopOfBook>), BotError> {
-    let url = format!("{clob_url}/book?token_id={token}");
-    let book: BookResponse = http.get(&url)
-        .send().await.map_err(|e| BotError::Trading(format!("clob book: {e}")))?
-        .json().await.map_err(|e| BotError::Trading(format!("clob book parse: {e}")))?;
+    let url = format!("{clob_url}/book");
+    let book: BookResponse = http
+        .get(&url)
+        .query(&[("token_id", token)])
+        .send()
+        .await
+        .map_err(|e| BotError::Trading(format!("clob book: {e}")))?
+        .error_for_status()
+        .map_err(|e| BotError::Trading(format!("clob book status: {e}")))?
+        .json()
+        .await
+        .map_err(|e| BotError::Trading(format!("clob book parse: {e}")))?;
 
     let bid = best_level(&book.bids, true);
     let ask = best_level(&book.asks, false);
     match (bid, ask) {
-        (Some((b, bs)), Some((a, asz))) => Ok((
+        (Some((b, bs)), Some((a, asz))) if b <= a => Ok((
             (b + a) / 2.0,
-            Some(TopOfBook { bid: b, ask: a, bid_size: bs, ask_size: asz }),
+            Some(TopOfBook {
+                bid: b,
+                ask: a,
+                bid_size: bs,
+                ask_size: asz,
+            }),
         )),
+        (Some((b, _)), Some((a, _))) => Err(BotError::Trading(format!(
+            "crossed CLOB book for token {token}: bid {b} > ask {a}"
+        ))),
         _ => Ok((fetch_mid(http, clob_url, token).await?, None)),
     }
 }
@@ -240,10 +346,13 @@ pub async fn fetch_prices(
         fetch_leg(http, clob_url, &market.away_token),
     )?;
     Ok(PolyPrices {
-        home, draw, away,
+        home,
+        draw,
+        away,
         sampled_at_ms: std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default().as_millis() as u64,
+            .unwrap_or_default()
+            .as_millis() as u64,
         tops: [top_h, top_d, top_a],
     })
 }
@@ -276,7 +385,10 @@ pub fn append_sample(dir: &str, sample: &AnalyticsSample) -> Result<(), BotError
     std::fs::create_dir_all(dir)?;
     let (y, m, d) = civil_date(sample.ts_ms as i64);
     let path = format!("{dir}/pm-samples-{y:04}-{m:02}-{d:02}.ndjson");
-    let mut f = std::fs::OpenOptions::new().create(true).append(true).open(path)?;
+    let mut f = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)?;
     let line = serde_json::to_string(sample)
         .map_err(|e| BotError::Trading(format!("sample encode: {e}")))?;
     writeln!(f, "{line}")?;
@@ -328,16 +440,28 @@ mod tests {
             half_spread: Some(0.02),
             pm: [0.45, 0.32, 0.23],
             pm_top: [
-                Some(TopOfBook { bid: 0.44, ask: 0.46, bid_size: 5000.0, ask_size: 7000.0 }),
+                Some(TopOfBook {
+                    bid: 0.44,
+                    ask: 0.46,
+                    bid_size: 5000.0,
+                    ask_size: 7000.0,
+                }),
                 None,
-                Some(TopOfBook { bid: 0.22, ask: 0.24, bid_size: 900.0, ask_size: 1200.0 }),
+                Some(TopOfBook {
+                    bid: 0.22,
+                    ask: 0.24,
+                    bid_size: 900.0,
+                    ask_size: 1200.0,
+                }),
             ],
         };
         append_sample(dir, &sample).unwrap();
         append_sample(dir, &sample).unwrap();
-        let content = std::fs::read_to_string(format!("{dir}/pm-samples-2026-07-05.ndjson")).unwrap();
+        let content =
+            std::fs::read_to_string(format!("{dir}/pm-samples-2026-07-05.ndjson")).unwrap();
         assert_eq!(content.lines().count(), 2);
-        let parsed: serde_json::Value = serde_json::from_str(content.lines().next().unwrap()).unwrap();
+        let parsed: serde_json::Value =
+            serde_json::from_str(content.lines().next().unwrap()).unwrap();
         assert_eq!(parsed["pm"][0], 0.45);
         assert_eq!(parsed["score"][0], 1);
         assert_eq!(parsed["pm_top"][0]["ask"], 0.46);
@@ -351,13 +475,28 @@ mod tests {
         // No assumption about how the venue sorts levels: best bid is the
         // highest price, best ask the lowest, whatever the array order.
         let bids = vec![
-            BookLevel { price: "0.30".into(), size: "100".into() },
-            BookLevel { price: "0.31".into(), size: "57".into() },
-            BookLevel { price: "0.29".into(), size: "200".into() },
+            BookLevel {
+                price: "0.30".into(),
+                size: "100".into(),
+            },
+            BookLevel {
+                price: "0.31".into(),
+                size: "57".into(),
+            },
+            BookLevel {
+                price: "0.29".into(),
+                size: "200".into(),
+            },
         ];
         let asks = vec![
-            BookLevel { price: "0.34".into(), size: "44".into() },
-            BookLevel { price: "0.32".into(), size: "122".into() },
+            BookLevel {
+                price: "0.34".into(),
+                size: "44".into(),
+            },
+            BookLevel {
+                price: "0.32".into(),
+                size: "122".into(),
+            },
         ];
         assert_eq!(best_level(&bids, true), Some((0.31, 57.0)));
         assert_eq!(best_level(&asks, false), Some((0.32, 122.0)));
@@ -365,9 +504,55 @@ mod tests {
     }
 
     #[test]
+    fn test_best_level_rejects_invalid_prices_and_sizes() {
+        let levels = vec![
+            BookLevel {
+                price: "NaN".into(),
+                size: "100".into(),
+            },
+            BookLevel {
+                price: "1.1".into(),
+                size: "100".into(),
+            },
+            BookLevel {
+                price: "0.4".into(),
+                size: "0".into(),
+            },
+            BookLevel {
+                price: "0.3".into(),
+                size: "-2".into(),
+            },
+            BookLevel {
+                price: "0.25".into(),
+                size: "12".into(),
+            },
+        ];
+        assert_eq!(best_level(&levels, true), Some((0.25, 12.0)));
+    }
+
+    #[test]
+    fn test_probability_parser_rejects_non_finite_and_out_of_range_values() {
+        assert_eq!(parse_probability("0.42", "price").unwrap(), 0.42);
+        for invalid in ["NaN", "inf", "-0.01", "1.01", "not-a-number"] {
+            assert!(
+                parse_probability(invalid, "price").is_err(),
+                "accepted {invalid}"
+            );
+        }
+    }
+
+    #[test]
     fn test_fifa_codes_cover_current_txline_fixture_names() {
-        for team in ["USA", "Bosnia & Herzegovina", "Cape Verde", "Ivory Coast",
-                     "Congo DR", "Switzerland", "South Korea", "Czechia"] {
+        for team in [
+            "USA",
+            "Bosnia & Herzegovina",
+            "Cape Verde",
+            "Ivory Coast",
+            "Congo DR",
+            "Switzerland",
+            "South Korea",
+            "Czechia",
+        ] {
             assert!(fifa_code(team).is_some(), "missing FIFA code for {team}");
         }
     }

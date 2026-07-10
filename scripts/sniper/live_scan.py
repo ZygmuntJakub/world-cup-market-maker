@@ -57,7 +57,7 @@ def http_json(url: str, payload=None):
 def discover(base_slugs: list[str]):
     """Returns (markets, relations). markets: token_id -> meta. relations:
     list of dicts describing checks over token ids."""
-    markets = {}          # token_id -> {question, event}
+    markets = {}          # YES token_id -> {question, event, no_token, neg_risk, tick}
     by_event = {}         # event slug -> [(question, token_id, outcome0)]
     for base in base_slugs:
         for suffix in SUB_EVENTS:
@@ -74,12 +74,15 @@ def discover(base_slugs: list[str]):
                 if m.get("closed") or not m.get("active"):
                     continue
                 try:
-                    token = json.loads(m["clobTokenIds"])[0]
+                    ids = json.loads(m["clobTokenIds"])
+                    token, no_token = ids[0], (ids[1] if len(ids) > 1 else None)
                     outcome0 = json.loads(m.get("outcomes", '["Yes"]'))[0]
                 except Exception:
                     continue
                 q = m.get("question", "")
-                markets[token] = {"question": q, "event": slug}
+                markets[token] = {"question": q, "event": slug, "no_token": no_token,
+                                  "neg_risk": bool(m.get("negRisk")),
+                                  "tick": m.get("orderPriceMinTickSize", 0.01)}
                 legs.append((q, token, outcome0))
             if legs:
                 by_event[slug] = legs
@@ -220,8 +223,9 @@ def evaluate(relations, books):
             edge = 1.0 - sum(asks) - sum(fee(a) for a in asks)
             if edge > NEAR_MISS:
                 yield {"kind": "BASKET", "event": r["event"], "edge": edge,
-                       "sum_ask": sum(asks), "legs": len(asks),
-                       "min_ask_usdc": min(q[3] for q in quotes)}
+                       "sum_ask": sum(asks), "n_legs": len(asks),
+                       "min_ask_usdc": min(q[3] for q in quotes),
+                       "legs": [[t, "BUY_YES", q[1]] for t, q in zip(r["tokens"], quotes)]}
         elif r["kind"] == "LADDER":
             lo, hi = books.get(r["lo"]), books.get(r["hi"])
             if not lo or not hi:
@@ -232,7 +236,8 @@ def evaluate(relations, books):
                 yield {"kind": "LADDER", "event": r["event"], "edge": edge,
                        "lo_q": r["lo_q"], "hi_q": r["hi_q"],
                        "lo_ask": lo[1], "hi_bid": hi[0],
-                       "usdc": min(lo[3], hi[2])}
+                       "usdc": min(lo[3], hi[2]),
+                       "legs": [[r["lo"], "BUY_YES", lo[1]], [r["hi"], "BUY_NO", hi[0]]]}
         elif r["kind"] == "EQUALITY":
             a, b = books.get(r["a"]), books.get(r["b"])
             if not a or not b:
@@ -241,11 +246,14 @@ def evaluate(relations, books):
             # other's ask plus fees (buy cheap YES + buy NO of the rich one).
             e1 = b[0] - a[1] - fee(a[1]) - fee(1 - b[0])   # buy a, sell b
             e2 = a[0] - b[1] - fee(b[1]) - fee(1 - a[0])   # buy b, sell a
-            for tag, e in [("buy-a-sell-b", e1), ("buy-b-sell-a", e2)]:
+            for tag, e, legs in [
+                ("buy-a-sell-b", e1, [[r["a"], "BUY_YES", a[1]], [r["b"], "BUY_NO", b[0]]]),
+                ("buy-b-sell-a", e2, [[r["b"], "BUY_YES", b[1]], [r["a"], "BUY_NO", a[0]]]),
+            ]:
                 if e > NEAR_MISS:
                     yield {"kind": "EQUALITY", "event": r["event"], "edge": e,
                            "dir": tag, "desc": r["desc"],
-                           "a": (a[0], a[1]), "b": (b[0], b[1])}
+                           "a": (a[0], a[1]), "b": (b[0], b[1]), "legs": legs}
         elif r["kind"] == "IMPLIES":
             sub, sup = books.get(r["sub"]), books.get(r["sup"])
             if not sub or not sup:
@@ -254,7 +262,8 @@ def evaluate(relations, books):
             e = sub[0] - sup[1] - fee(sup[1]) - fee(1 - sub[0])
             if e > NEAR_MISS:
                 yield {"kind": "IMPLIES", "event": r["event"], "edge": e,
-                       "desc": r["desc"], "sub": (sub[0], sub[1]), "sup": (sup[0], sup[1])}
+                       "desc": r["desc"], "sub": (sub[0], sub[1]), "sup": (sup[0], sup[1]),
+                       "legs": [[r["sup"], "BUY_YES", sup[1]], [r["sub"], "BUY_NO", sub[0]]]}
         elif r["kind"] == "ADVANCE":
             adv, win, draw = books.get(r["adv"]), books.get(r["win"]), books.get(r["draw"])
             if not adv or not win or not draw:
@@ -264,10 +273,14 @@ def evaluate(relations, books):
             # advance <= win90+draw: buy win + draw + NO(advance), payoff >= 1
             cost2 = win[1] + draw[1] + (1 - adv[0])
             e2 = 1.0 - cost2 - fee(win[1]) - fee(draw[1]) - fee(1 - adv[0])
-            for tag, e in [("adv>=win", e1), ("adv<=win+draw", e2)]:
+            for tag, e, legs in [
+                ("adv>=win", e1, [[r["adv"], "BUY_YES", adv[1]], [r["win"], "BUY_NO", win[0]]]),
+                ("adv<=win+draw", e2, [[r["win"], "BUY_YES", win[1]], [r["draw"], "BUY_YES", draw[1]],
+                                       [r["adv"], "BUY_NO", adv[0]]]),
+            ]:
                 if e > NEAR_MISS:
                     yield {"kind": "ADVANCE", "event": r["event"], "edge": e,
-                           "bound": tag, "team": r["team"]}
+                           "bound": tag, "team": r["team"], "legs": legs}
 
 
 def main() -> None:
