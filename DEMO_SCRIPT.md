@@ -31,6 +31,10 @@ Click a "⛓ notarized" link → the pre-opened explorer tab:
 
 > "Here's one on devnet. Fixture, final score, P&L, and the chain hash — each memo commits to everything before it, so this track record can't be quietly rewritten. The bot's memory of what it published *is* the blockchain: restart it from zero and it reads its own memos back before adding new ones."
 
+Scroll the explorer to the restatement memo (or have it pre-opened in a second tab):
+
+> "And we know this works, because it caught *us*. Mid-tournament we found an accounting bug — matched trades settled at an average price, which erased the spread income and understated every published result. We couldn't just fix it quietly: the corrected history no longer matched the chain, and the notary refused to continue. So the correction is public — this memo declares the restatement, names the superseded chain head, and the new chain's genesis commits to the old one. The wrong numbers stay on-chain forever, next to the right ones. That's the whole point."
+
 ## 1:30–3:30 — Replay a knockout thriller (the core segment)
 
 Start the replay command; switch to the localhost dashboard.
@@ -81,12 +85,13 @@ beats (times approximate, gap-capping compresses quiet stretches):
 | ~2:40 | penalty shootout | quoting stops, O/U settled from score |
 | ~3:15 | `game_finalised` → book settles, realized P&L lands | settlement + capital update |
 
-This match settles negative — use it, don't hide it: "a chaotic
-penalties match, and the risk gate capped the damage; every one of
-these numbers, good or bad, is notarized on-chain." The honesty *is*
-the pitch — same stance as the published NO-GO markout study.
-(Re-measure the exact replay P&L in rehearsal — the engine has been
-recalibrated since the last measurement.)
+Whatever this match settles at, use it honestly: every number, good or
+bad, is notarized on-chain, and the restated accounting (see the
+restatement beat above) is the proof we mean it. The honesty *is* the
+pitch — same stance as the published NO-GO markout study.
+(Re-measure the exact replay P&L in rehearsal — both the settlement
+accounting and the risk-gate behavior changed on July 10, so all
+previously noted P&L figures are stale.)
 
 ## Pre-recording checklist
 
