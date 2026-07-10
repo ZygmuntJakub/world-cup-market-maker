@@ -538,6 +538,12 @@ fn build_dashboard(engine: &Engine, labels: &SharedLabels) -> DashboardDto {
     let fixtures: Vec<DashboardFixtureDto> = ids.into_iter().filter_map(|fid| {
         let match_state = engine.match_state(fid)?;
         let book = engine.book(fid);
+        // A finalised fixture with no book was never actually quoted/traded
+        // — e.g. a result backfilled from stat-validation after an outage,
+        // with no live tape/danger history behind it. Not worth a card.
+        if engine.is_finished(fid) && book.is_none() {
+            return None;
+        }
         let unrealized_pnl_usdc = book.zip(engine.fair_value(fid))
             .map(|(b, fv)| b.unrealized_pnl(fv)).unwrap_or(0.0);
         Some(DashboardFixtureDto {
@@ -582,7 +588,13 @@ fn build_dashboard(engine: &Engine, labels: &SharedLabels) -> DashboardDto {
     // in directory order, so raw settlement order can be scrambled — the
     // displayed running capital is recomputed as a cumulative sum in match
     // order so the equity curve always reads left-to-right in time.
-    let mut settled: Vec<_> = engine.settlement_history().to_vec();
+    // Same "never actually traded" filter as the fixtures list above — a
+    // zero-trade settlement is a backfilled result, not a real market-made
+    // match, and shouldn't appear on the equity curve or history table.
+    let mut settled: Vec<_> = engine.settlement_history().iter()
+        .filter(|s| s.trades > 0)
+        .cloned()
+        .collect::<Vec<_>>();
     settled.sort_by_key(|s| s.timestamp_ms);
     let mut running = engine.starting_capital();
     let history = settled.into_iter().map(|s| {
