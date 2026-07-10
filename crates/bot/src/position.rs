@@ -38,14 +38,28 @@ pub struct Fill {
 }
 
 /// Aggregated state for one leg of one fixture.
+///
+/// P&L is accumulated **per fill at the fill's own price** into the two
+/// possible resolutions (`pnl_win`/`pnl_lose`). It must never be recomputed
+/// from a direction-pooled average price: an MM's longs execute at the bid
+/// and shorts at the ask, and pooling them into one VWAP settles matched
+/// flow to zero — silently destroying exactly the spread income the whole
+/// strategy exists to earn. (Found live 2026-07-10: 22 matches of "random
+/// flow somehow beats us" traced to this; a locked-in back-at-0.48 /
+/// lay-at-0.52 pair settled to 0.00 instead of +1.60 per 10 staked.)
 #[derive(Debug, Clone, Default)]
 pub struct LegBook {
     /// Positive = net long stake, negative = net short stake, in USDC.
     pub net_stake:   f64,
-    /// Volume-weighted average probability across all fills on this leg.
+    /// Volume-weighted average probability across all fills on this leg —
+    /// display/diagnostics only, never an input to P&L.
     pub avg_prob:    f64,
     /// Cumulative volume (sum of all fill stakes) for VWAP denominator.
     volume:          f64,
+    /// P&L if this outcome happens: Σ Long +S·(1/p − 1), Short −S·(1/p − 1).
+    pnl_win:         f64,
+    /// P&L if this outcome doesn't happen: Σ Long −S, Short +S.
+    pnl_lose:        f64,
     /// Settled P&L once the match result is known.
     pub realized_pnl: f64,
     pub settled:     bool,
@@ -70,15 +84,17 @@ impl LegBook {
         };
         self.volume   = new_vol;
         self.net_stake += signed;
+        if probability > 0.0 {
+            self.pnl_win += signed * (1.0 / probability - 1.0);
+        }
+        self.pnl_lose -= signed;
         self.fill_count += 1;
     }
 
-    /// Unrealized P&L using `fair_prob` as mark-to-market price.
-    /// Formula: net_stake × (fair / avg - 1), i.e. how much better/worse
-    /// fair value is vs our average entry price.
+    /// Unrealized P&L: the expected settlement value under `fair_prob`.
     pub fn unrealized_pnl(&self, fair_prob: f64) -> f64 {
-        if self.settled || self.volume == 0.0 || self.avg_prob == 0.0 { return 0.0; }
-        self.net_stake * (fair_prob / self.avg_prob - 1.0)
+        if self.settled || self.volume == 0.0 { return 0.0; }
+        fair_prob * self.pnl_win + (1.0 - fair_prob) * self.pnl_lose
     }
 
     /// Settle this leg. `won` = true if this outcome actually happened.
@@ -88,16 +104,7 @@ impl LegBook {
     pub fn settle(&mut self, won: bool) -> f64 {
         if self.settled { return 0.0; }
         self.settled = true;
-        self.realized_pnl = if won {
-            // Long: gain stake × (odds − 1) = stake × (1/avg_prob − 1)
-            // Short: lose stake × (odds − 1)
-            if self.avg_prob > 0.0 {
-                self.net_stake * (1.0 / self.avg_prob - 1.0)
-            } else { 0.0 }
-        } else {
-            // Long: lose stake. Short: gain stake.
-            -self.net_stake
-        };
+        self.realized_pnl = if won { self.pnl_win } else { self.pnl_lose };
         self.realized_pnl
     }
 
@@ -105,12 +112,8 @@ impl LegBook {
     /// has no remaining risk — its outcome is already realized — so it
     /// contributes nothing to worst-case exposure.
     pub fn pnl_if(&self, won: bool) -> f64 {
-        if self.settled || self.volume == 0.0 || self.avg_prob == 0.0 { return 0.0; }
-        if won {
-            self.net_stake * (1.0 / self.avg_prob - 1.0)
-        } else {
-            -self.net_stake
-        }
+        if self.settled || self.volume == 0.0 { return 0.0; }
+        if won { self.pnl_win } else { self.pnl_lose }
     }
 }
 
@@ -473,5 +476,24 @@ mod tests {
         let upnl = pm.total_unrealized_pnl(|id| fv_map.get(&id));
         // 100 × (0.60/0.40 - 1) = +50
         assert!((upnl - 50.0).abs() < 1e-9, "unrealized={upnl}");
+    }
+}
+
+#[cfg(test)]
+mod spread_bug_tests {
+    use super::*;
+
+    #[test]
+    fn test_matched_long_short_captures_spread() {
+        // The MM's whole business: back at bid 0.48, lay at ask 0.52, same
+        // stake. That's a locked-in spread profit if the outcome happens
+        // (and zero if not) — settlement must not destroy it.
+        let mut leg = LegBook::default();
+        leg.apply(Direction::Long, 0.48, 10.0);
+        leg.apply(Direction::Short, 0.52, 10.0);
+
+        let pnl_won = leg.pnl_if(true);
+        assert!(pnl_won > 1.5 && pnl_won < 1.7,
+            "matched flow must keep the spread: expected ~+1.60, got {pnl_won:+.4}");
     }
 }
