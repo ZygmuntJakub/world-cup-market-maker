@@ -40,7 +40,26 @@ pub struct QuotingConfig {
     pub offer_expiry_secs: u64,
     pub divergence_threshold: f64,
     pub divergence_mult: f64,
+    /// Venue-shock trigger: Polymarket mid jumping ≥ this (any leg, vs ~30s
+    /// back) while our fair is quiet means the venue saw something our
+    /// pipeline hasn't — widen defensively before the stale quote is picked
+    /// off. Thresholds validated by scripts/analysis/venue_shock_backtest.py
+    /// (87% of goals caught with a median 72s of early warning at 0.05;
+    /// 0.08 trades a little coverage for half the false fires).
+    #[serde(default = "default_venue_shock_theta")]
+    pub venue_shock_theta: f64,
+    /// Our own fair must have moved less than this over the same window for
+    /// the jump to count as "the venue knows something we don't".
+    #[serde(default = "default_venue_shock_fair_quiet")]
+    pub venue_shock_fair_quiet: f64,
+    /// Spread multiplier while a venue shock is active.
+    #[serde(default = "default_venue_shock_mult")]
+    pub venue_shock_mult: f64,
 }
+
+fn default_venue_shock_theta() -> f64 { 0.08 }
+fn default_venue_shock_fair_quiet() -> f64 { 0.03 }
+fn default_venue_shock_mult() -> f64 { 3.0 }
 
 #[derive(Debug, Deserialize, Clone)]
 pub struct WebConfig {

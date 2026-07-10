@@ -83,6 +83,9 @@ mod tests {
             offer_expiry_secs: 30,
             divergence_threshold: 0.05,
             divergence_mult: 2.0,
+            venue_shock_theta: 0.08,
+            venue_shock_fair_quiet: 0.03,
+            venue_shock_mult: 3.0,
         }
     }
 

@@ -41,13 +41,15 @@ export interface SpreadMultipliers {
   danger: number
   phase: number
   divergence: number
+  /// Polymarket repriced sharply while our fair sat still — defensive widening.
+  venue_shock: number
   total: number
 }
 
 export type TapeKind =
   | 'goal' | 'card' | 'kickoff' | 'phase' | 'penalty' | 'finalised'
   | 'fill' | 'fill_rejected' | 'settlement' | 'verified' | 'verify_failed'
-  | 'notarised'
+  | 'notarised' | 'venue_shock'
 
 export interface TapeEvent {
   fixture_id: number

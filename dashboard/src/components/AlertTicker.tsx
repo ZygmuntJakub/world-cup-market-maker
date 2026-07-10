@@ -8,6 +8,7 @@ const KIND_STYLE: Partial<Record<TapeKind, string>> = {
   verify_failed: 'text-amber-400',
   fill_rejected: 'text-red-400',
   notarised: 'text-sky-400',
+  venue_shock: 'text-amber-300',
 }
 
 /** Latest headline events, newest first, in one quiet strip. */

@@ -15,6 +15,7 @@ const KIND_ICON: Record<TapeKind, string> = {
   verified: '✓',
   verify_failed: '⚠',
   notarised: '⛓',
+  venue_shock: '🛡',
 }
 
 const KIND_CLASS: Partial<Record<TapeKind, string>> = {
@@ -27,6 +28,7 @@ const KIND_CLASS: Partial<Record<TapeKind, string>> = {
   verify_failed: 'text-amber-400',
   finalised: 'text-neutral-200 font-semibold',
   notarised: 'text-sky-400',
+  venue_shock: 'text-amber-300 font-semibold',
 }
 
 function TapeRow({ e }: { e: TapeEvent }) {
@@ -224,6 +226,7 @@ export function FixtureDrawer({
                 <Multiplier name="danger" value={m.danger} />
                 <Multiplier name="phase" value={m.phase} />
                 <Multiplier name="diverge" value={m.divergence} />
+                <Multiplier name="venue" value={m.venue_shock} />
               </div>
             </div>
           )}

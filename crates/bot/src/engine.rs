@@ -41,6 +41,16 @@ struct FixtureState {
     /// Latest Polymarket midpoints for this fixture's three legs — the
     /// live-venue benchmark our fair value is compared against.
     polymarket: Option<crate::polymarket::PolyPrices>,
+    /// Recent PM mids [(event ts, [h,d,a])] from the analytics sample
+    /// stream — the venue-shock trigger's lookback window.
+    pm_history: std::collections::VecDeque<(u64, [f64; 3])>,
+    /// Our own fair at recent recomputes — "were we quiet" evidence.
+    fair_history: std::collections::VecDeque<(u64, [f64; 3])>,
+    /// An active venue shock: the venue repriced sharply while our fair sat
+    /// still, so quotes are defensively widened until we catch up.
+    venue_shock: Option<VenueShock>,
+    /// When the last shock cleared (event time) — refractory bookkeeping.
+    shock_cleared_ms: u64,
     /// Event-time milliseconds this fixture spent in-play / actually quoted —
     /// quote uptime is the market maker's "we don't pull markets" metric.
     inplay_ms: u64,
@@ -85,6 +95,7 @@ pub enum TapeKind {
     Verified,
     VerifyFailed,
     Notarised,
+    VenueShock,
 }
 
 /// One entry on the global tape.
@@ -134,12 +145,45 @@ impl Default for FixtureState {
             verification: None,
             danger_history: std::collections::VecDeque::new(),
             polymarket: None,
+            pm_history: std::collections::VecDeque::new(),
+            fair_history: std::collections::VecDeque::new(),
+            venue_shock: None,
+            shock_cleared_ms: 0,
             inplay_ms: 0,
             quoting_ms: 0,
             fair: None,
             quote: None,
         }
     }
+}
+
+/// One active venue shock (see `Engine::on_pm_sample`).
+#[derive(Debug, Clone)]
+struct VenueShock {
+    fired_at_ms: u64,
+    /// Our fair at fire time — the shock clears once fair moves enough
+    /// from here (we caught up) or times out.
+    fair_at_fire: [f64; 3],
+}
+
+// Venue-shock parameters validated by scripts/analysis/venue_shock_backtest.py
+// (87% of score changes caught, median 72s early warning at θ=0.05; the θ
+// itself lives in config). Times are event time — never the wall clock.
+const SHOCK_LOOKBACK_MS: u64 = 30_000;
+const SHOCK_HISTORY_MS: u64 = 180_000;
+const SHOCK_MAX_MS: u64 = 120_000;
+const SHOCK_REFRACTORY_MS: u64 = 30_000;
+const SHOCK_CATCHUP_FRAC: f64 = 0.75;
+const SHOCK_MAX_PM_SPREAD: f64 = 0.05;
+/// Era gate: 2026-07-10 18:00:00 UTC — the feature's deployment time.
+/// Events before it can never fire a shock, so rebuilding the tournament
+/// history yields the exact P&L already notarized on-chain; a retroactive
+/// quote change would (correctly) halt the notary on a forked chain.
+const VENUE_SHOCK_ACTIVE_FROM_MS: u64 = 1_783_706_400_000;
+
+/// Largest per-leg absolute difference between two probability triples.
+fn max_leg_move(a: &[f64; 3], b: &[f64; 3]) -> f64 {
+    a.iter().zip(b.iter()).map(|(x, y)| (x - y).abs()).fold(0.0, f64::max)
 }
 
 pub struct Engine {
@@ -369,6 +413,32 @@ impl Engine {
         let market = model::MarketOdds { home: h, draw: d, away: a };
         let fair = model::fair_value(&market, &fx.match_state);
 
+        // Track our own fair over event time — the venue-shock trigger
+        // needs "did WE move" evidence over the same lookback it applies
+        // to the venue.
+        let now = fx.last_event_ms;
+        let fair_now = [fair.home_win, fair.draw, fair.away_win];
+        if fx.fair_history.back().is_none_or(|(t, _)| now > *t) {
+            fx.fair_history.push_back((now, fair_now));
+            while fx.fair_history.front().is_some_and(|(t, _)| now.saturating_sub(*t) > SHOCK_HISTORY_MS) {
+                fx.fair_history.pop_front();
+            }
+        }
+
+        // An active shock clears when our fair has caught up with the move
+        // the venue front-ran (or the timeout passes) — checked here, in
+        // event time, so live and replay behave identically.
+        if let Some(shock) = &fx.venue_shock {
+            let caught_up = max_leg_move(&fair_now, &shock.fair_at_fire)
+                >= SHOCK_CATCHUP_FRAC * cfg.venue_shock_theta;
+            let timed_out = now.saturating_sub(shock.fired_at_ms) >= SHOCK_MAX_MS;
+            if caught_up || timed_out {
+                fx.venue_shock = None;
+                fx.shock_cleared_ms = now;
+            }
+        }
+        let venue_shock = if fx.venue_shock.is_some() { cfg.venue_shock_mult } else { 1.0 };
+
         let danger_score = fx.danger.score(fx.last_event_ms);
         let ms_since_goal = if fx.last_goal_ms == 0 {
             0
@@ -385,6 +455,7 @@ impl Engine {
             state: &fx.match_state,
             ms_since_goal,
             in_running: fx.in_running,
+            venue_shock,
         };
         let quote = quoting::compute_quote(&ctx, cfg);
 
@@ -528,6 +599,72 @@ impl Engine {
         if let Some(fx) = self.fixtures.get_mut(&fixture_id) {
             fx.polymarket = Some(prices);
             self.revision += 1;
+        }
+    }
+
+    /// One recorded Polymarket sample flowing through the event stream —
+    /// the venue-shock trigger. A sharp venue move while our own fair sat
+    /// still means the venue saw something our pipeline hasn't (the markout
+    /// study measured a median ≥46s venue lead after goals) — widen
+    /// defensively before the stale quote gets picked off.
+    ///
+    /// Samples come from `recordings/analytics/` in tail *and* replay, so
+    /// rebuild and demo replays reproduce live shocks bit for bit. The era
+    /// gate keeps every event before activation shock-free: earlier
+    /// settlements were already notarized on-chain, and their rebuilt P&L
+    /// must keep hashing to the published chain.
+    pub fn on_pm_sample(
+        &mut self,
+        fixture_id: i64,
+        ts_ms: u64,
+        pm: [f64; 3],
+        pm_spreads: [Option<f64>; 3],
+    ) {
+        let theta = self.quoting_cfg.venue_shock_theta;
+        let fair_quiet = self.quoting_cfg.venue_shock_fair_quiet;
+        let Some(fx) = self.fixtures.get_mut(&fixture_id) else { return };
+
+        fx.pm_history.push_back((ts_ms, pm));
+        while fx.pm_history.front().is_some_and(|(t, _)| ts_ms.saturating_sub(*t) > SHOCK_HISTORY_MS) {
+            fx.pm_history.pop_front();
+        }
+
+        if ts_ms < VENUE_SHOCK_ACTIVE_FROM_MS
+            || !fx.in_running
+            || fx.venue_shock.is_some()
+            || ts_ms < fx.shock_cleared_ms + SHOCK_REFRACTORY_MS
+        {
+            return;
+        }
+        // Reference = the newest sample at least the lookback ago.
+        let pm_ref = fx.pm_history.iter().rev()
+            .find(|(t, _)| ts_ms.saturating_sub(*t) >= SHOCK_LOOKBACK_MS)
+            .map(|(_, p)| *p);
+        let fair_ref = fx.fair_history.iter().rev()
+            .find(|(t, _)| ts_ms.saturating_sub(*t) >= SHOCK_LOOKBACK_MS)
+            .map(|(_, f)| *f);
+        let (Some(pm_ref), Some(fair_ref)) = (pm_ref, fair_ref) else { return };
+        let Some(fair_now) = fx.fair.as_ref().map(|f| [f.home_win, f.draw, f.away_win]) else { return };
+
+        let moves: Vec<f64> = pm.iter().zip(pm_ref.iter()).map(|(a, b)| (a - b).abs()).collect();
+        let leg = (0..3).max_by(|&i, &j| moves[i].total_cmp(&moves[j])).unwrap_or(0);
+        // A "jump" quoted through a wide/empty book is noise, not information.
+        let spread_ok = pm_spreads[leg].is_none_or(|s| s <= SHOCK_MAX_PM_SPREAD);
+
+        if moves[leg] >= theta && max_leg_move(&fair_now, &fair_ref) <= fair_quiet && spread_ok {
+            fx.venue_shock = Some(VenueShock { fired_at_ms: ts_ms, fair_at_fire: fair_now });
+            let (minute, hg, ag) = (fx.match_state.minute(), fx.match_state.home_goals, fx.match_state.away_goals);
+            self.revision += 1;
+            self.push_tape(TapeEvent {
+                fixture_id, timestamp_ms: ts_ms, minute,
+                home_goals: hg, away_goals: ag,
+                kind: TapeKind::VenueShock,
+                detail: format!(
+                    "Polymarket repriced first (Δ{:.2} {}) — widened defensively",
+                    moves[leg], ["home", "draw", "away"][leg]
+                ),
+            });
+            self.recompute(fixture_id);
         }
     }
 
@@ -687,6 +824,9 @@ mod tests {
             offer_expiry_secs: 30,
             divergence_threshold: 0.05,
             divergence_mult: 2.0,
+            venue_shock_theta: 0.08,
+            venue_shock_fair_quiet: 0.03,
+            venue_shock_mult: 3.0,
         }
     }
 
@@ -1053,5 +1193,89 @@ mod tests {
         assert_eq!(*id, 1);
         assert_eq!(state.clock_seconds, 600);
         assert!(*in_running);
+    }
+
+    /// Puts a fixture in-play with a fair value and a PM baseline at `t0`.
+    fn seed_for_shock(engine: &mut Engine, t0: u64) -> [f64; 3] {
+        engine.on_odds(&odds(1, t0));
+        let f = engine.fair_value(1).expect("fair after odds");
+        let pm0 = [f.home_win, f.draw, f.away_win];
+        engine.on_pm_sample(1, t0, pm0, [None, None, None]);
+        pm0
+    }
+
+    #[test]
+    fn test_venue_shock_fires_and_clears_on_fair_catchup() {
+        let t0 = super::VENUE_SHOCK_ACTIVE_FROM_MS + 1_000;
+        let mut engine = Engine::new(test_quoting_cfg(), test_risk_cfg());
+        let pm0 = seed_for_shock(&mut engine, t0);
+
+        // 31s later PM jumps 0.15 on home while our fair hasn't moved.
+        let jumped = [pm0[0] - 0.15, pm0[1] + 0.10, pm0[2] + 0.05];
+        engine.on_pm_sample(1, t0 + 31_000, jumped, [None, None, None]);
+
+        let q = engine.quote(1).expect("quote");
+        assert_eq!(q.multipliers.venue_shock, 3.0, "shock must widen the spread");
+        assert!(engine.tape_for(1).iter().any(|e| matches!(e.kind, TapeKind::VenueShock)),
+            "shock must land on the tape");
+
+        // Our fair catches up (odds move sharply) — the shock must clear.
+        engine.on_odds(&OddsSnapshot {
+            fixture_id: 1, home_odds: 3.60, draw_odds: 3.20, away_odds: 2.20,
+            in_running: true, timestamp_ms: t0 + 45_000,
+        });
+        let q = engine.quote(1).expect("quote");
+        assert_eq!(q.multipliers.venue_shock, 1.0, "shock must clear once fair catches up");
+    }
+
+    #[test]
+    fn test_venue_shock_expires_after_timeout() {
+        let t0 = super::VENUE_SHOCK_ACTIVE_FROM_MS + 1_000;
+        let mut engine = Engine::new(test_quoting_cfg(), test_risk_cfg());
+        let pm0 = seed_for_shock(&mut engine, t0);
+        engine.on_pm_sample(1, t0 + 31_000,
+            [pm0[0] - 0.15, pm0[1] + 0.10, pm0[2] + 0.05], [None, None, None]);
+        assert_eq!(engine.quote(1).unwrap().multipliers.venue_shock, 3.0);
+
+        // Same odds re-arrive (fair unchanged) after the timeout window.
+        engine.on_odds(&odds(1, t0 + 31_000 + super::SHOCK_MAX_MS + 1));
+        assert_eq!(engine.quote(1).unwrap().multipliers.venue_shock, 1.0,
+            "shock must not outlive its timeout even if fair never moves");
+    }
+
+    #[test]
+    fn test_venue_shock_era_gate_protects_notarized_history() {
+        // Identical jump before the activation timestamp must do nothing:
+        // pre-activation history was already settled AND notarized on-chain,
+        // so a retroactive quote change would fork the published chain.
+        let t0 = 1_000_000u64; // long before the gate
+        let mut engine = Engine::new(test_quoting_cfg(), test_risk_cfg());
+        let pm0 = seed_for_shock(&mut engine, t0);
+        engine.on_pm_sample(1, t0 + 31_000,
+            [pm0[0] - 0.15, pm0[1] + 0.10, pm0[2] + 0.05], [None, None, None]);
+
+        assert_eq!(engine.quote(1).unwrap().multipliers.venue_shock, 1.0,
+            "no shock may fire for events before the activation era");
+        assert!(!engine.tape_for(1).iter().any(|e| matches!(e.kind, TapeKind::VenueShock)));
+    }
+
+    #[test]
+    fn test_venue_shock_ignores_jump_when_fair_moved_too() {
+        // If our own fair moved with the venue there's no information
+        // asymmetry — the jump must not fire.
+        let t0 = super::VENUE_SHOCK_ACTIVE_FROM_MS + 1_000;
+        let mut engine = Engine::new(test_quoting_cfg(), test_risk_cfg());
+        let pm0 = seed_for_shock(&mut engine, t0);
+
+        // Fair reprices first (odds swing), then PM follows 31s later.
+        engine.on_odds(&OddsSnapshot {
+            fixture_id: 1, home_odds: 3.60, draw_odds: 3.20, away_odds: 2.20,
+            in_running: true, timestamp_ms: t0 + 40_000,
+        });
+        engine.on_pm_sample(1, t0 + 62_000,
+            [pm0[0] - 0.15, pm0[1] + 0.10, pm0[2] + 0.05], [None, None, None]);
+
+        assert_eq!(engine.quote(1).unwrap().multipliers.venue_shock, 1.0,
+            "venue catching up to US is not a shock");
     }
 }

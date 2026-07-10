@@ -47,6 +47,12 @@ struct Args {
     #[arg(long)]
     skip_prematch: bool,
 
+    /// Directory of recorded Polymarket analytics samples to interleave
+    /// into a replay by timestamp, so venue-shock behavior reproduces
+    /// exactly. Ignored if the directory has no samples for the fixture.
+    #[arg(long, default_value = "recordings/analytics")]
+    pm_samples: String,
+
     /// Tail a live --record directory (like `tail -f` across all its NDJSON
     /// files) and feed new lines into the engine. Lets a live bot run
     /// alongside a recorder process without opening its own TxLINE SSE
@@ -72,7 +78,7 @@ async fn main() -> anyhow::Result<()> {
     tracing::info!("Bot starting — capital {} USDC", cfg.risk.capital_usdc);
 
     if let Some(replay_path) = args.replay {
-        run_replay(&replay_path, args.replay_speed, args.skip_prematch, cfg).await?;
+        run_replay(&replay_path, args.replay_speed, args.skip_prematch, &args.pm_samples, cfg).await?;
         return Ok(());
     }
 
@@ -834,16 +840,111 @@ fn process_ndjson_event(
                 maybe_taker_trade(engine, taker, update.fixture_id, update.timestamp_ms, labels);
             }
         }
+        // A recorded Polymarket analytics sample (see polymarket.rs) fed
+        // back through the event stream — drives the venue-shock trigger
+        // identically in live tail, rebuild, and replay.
+        "polymarket" => {
+            let (Some(fid), Some(ts)) = (data["fixture_id"].as_i64(), data["ts_ms"].as_u64()) else { return };
+            let pm_arr = &data["pm"];
+            let (Some(h), Some(d), Some(a)) =
+                (pm_arr[0].as_f64(), pm_arr[1].as_f64(), pm_arr[2].as_f64()) else { return };
+            let spread_of = |i: usize| -> Option<f64> {
+                let t = &data["pm_top"][i];
+                Some(t["ask"].as_f64()? - t["bid"].as_f64()?)
+            };
+            let top_of = |i: usize| -> Option<polymarket::TopOfBook> {
+                let t = &data["pm_top"][i];
+                Some(polymarket::TopOfBook {
+                    bid: t["bid"].as_f64()?, ask: t["ask"].as_f64()?,
+                    bid_size: t["bid_size"].as_f64()?, ask_size: t["ask_size"].as_f64()?,
+                })
+            };
+            engine.on_pm_sample(fid, ts, [h, d, a], [spread_of(0), spread_of(1), spread_of(2)]);
+            // Keep the display panel in sync too — this is what lets a
+            // replayed demo show venue prices without a live poller.
+            engine.set_polymarket(fid, polymarket::PolyPrices {
+                home: h, draw: d, away: a,
+                sampled_at_ms: ts,
+                tops: [top_of(0), top_of(1), top_of(2)],
+            });
+        }
         _ => {}
     }
 }
 
 // ── Replay ────────────────────────────────────────────────────────────────────
 
+/// Merges a fixture's recorded Polymarket analytics samples into its
+/// recording, by timestamp, as `{"stream":"polymarket",...}` lines — so a
+/// replay drives the venue-shock trigger through the identical event
+/// sequence the live run saw. Returns the merged temp file's path, or None
+/// when there's nothing to merge for this fixture.
+fn merge_pm_samples_for_replay(
+    recording_path: &str,
+    samples_dir: &str,
+) -> anyhow::Result<Option<std::path::PathBuf>> {
+    use std::io::Write as _;
+
+    let stem = std::path::Path::new(recording_path)
+        .file_stem().and_then(|s| s.to_str()).unwrap_or("");
+    let Some(fid) = stem.split('_').next().and_then(|p| p.parse::<i64>().ok()) else {
+        return Ok(None);
+    };
+    let needle = format!("\"fixture_id\":{fid}");
+
+    // (ts, line) for the fixture's samples, wrapped in the stream envelope.
+    let mut sample_lines: Vec<(u64, String)> = Vec::new();
+    let Ok(entries) = std::fs::read_dir(samples_dir) else { return Ok(None) };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.extension().and_then(|e| e.to_str()) != Some("ndjson") { continue; }
+        let Ok(text) = std::fs::read_to_string(&p) else { continue };
+        for line in text.lines() {
+            if !line.contains(&needle) { continue; }
+            let Ok(obj) = serde_json::from_str::<serde_json::Value>(line) else { continue };
+            if obj["fixture_id"].as_i64() != Some(fid) { continue; }
+            let Some(ts) = obj["ts_ms"].as_u64() else { continue };
+            sample_lines.push((ts, format!(
+                "{{\"stream\":\"polymarket\",\"ts\":{ts},\"data\":{obj}}}"
+            )));
+        }
+    }
+    if sample_lines.is_empty() {
+        return Ok(None);
+    }
+
+    let recording = std::fs::read_to_string(recording_path)?;
+    let mut merged: Vec<(u64, String)> = recording.lines()
+        .filter(|l| !l.trim().is_empty())
+        .filter_map(|l| {
+            let ts = serde_json::from_str::<serde_json::Value>(l).ok()?["ts"].as_u64()?;
+            Some((ts, l.to_string()))
+        })
+        .collect();
+    let n_samples = sample_lines.len();
+    merged.extend(sample_lines);
+    merged.sort_by_key(|(ts, _)| *ts);
+
+    let out_path = std::env::temp_dir().join(format!("replay-merged-{fid}.ndjson"));
+    let mut out = std::fs::File::create(&out_path)?;
+    for (_, line) in &merged {
+        writeln!(out, "{line}")?;
+    }
+    tracing::info!(
+        "Interleaved {n_samples} Polymarket samples into the replay (venue-shock enabled)"
+    );
+    Ok(Some(out_path))
+}
+
 /// Replays a recorded NDJSON file through the same engine used by `--run`,
 /// so a demo can show live-looking quotes from a match that already ended.
-async fn run_replay(path: &str, speed: f64, skip_prematch: bool, cfg: Config) -> anyhow::Result<()> {
+async fn run_replay(path: &str, speed: f64, skip_prematch: bool, pm_samples: &str, cfg: Config) -> anyhow::Result<()> {
     tracing::info!("Replaying {path} at {speed}× speed...");
+
+    // Venue-shock determinism: interleave the fixture's recorded Polymarket
+    // samples so the replayed engine sees the exact event sequence the live
+    // run did. Label/kickoff detection still use the original path.
+    let merged = merge_pm_samples_for_replay(path, pm_samples)?;
 
     let skip_before_ts = if skip_prematch {
         let kickoff = recorder::find_kickoff_ts(path)?;
@@ -876,7 +977,11 @@ async fn run_replay(path: &str, speed: f64, skip_prematch: bool, cfg: Config) ->
     let mut n = 0u64;
     let mut since_print = 0u64;
 
-    recorder::replay(path, speed, skip_before_ts, |stream, data| {
+    let feed_path = merged.as_ref()
+        .and_then(|p| p.to_str())
+        .unwrap_or(path)
+        .to_string();
+    recorder::replay(&feed_path, speed, skip_before_ts, |stream, data| {
         n += 1;
         {
             let mut eng = engine.write().unwrap();
@@ -1081,12 +1186,15 @@ struct TailCursor {
     path: std::path::PathBuf,
     reader: std::io::BufReader<std::fs::File>,
     offset: u64,
+    /// True for `analytics/pm-samples-*.ndjson` files, whose lines are flat
+    /// `AnalyticsSample` records rather than `{stream, ts, data}` envelopes.
+    analytics: bool,
     /// (recorder ts, stream, data) of the next line, if one is ready.
     pending: Option<(u64, String, serde_json::Value)>,
 }
 
 impl TailCursor {
-    fn open(path: std::path::PathBuf, offset: u64) -> std::io::Result<Self> {
+    fn open(path: std::path::PathBuf, offset: u64, analytics: bool) -> std::io::Result<Self> {
         use std::io::{Seek, SeekFrom};
         let mut file = std::fs::File::open(&path)?;
         file.seek(SeekFrom::Start(offset))?;
@@ -1094,6 +1202,7 @@ impl TailCursor {
             path,
             reader: std::io::BufReader::new(file),
             offset,
+            analytics,
             pending: None,
         };
         cur.advance();
@@ -1119,9 +1228,14 @@ impl TailCursor {
             self.offset += n as u64;
             if line.trim().is_empty() { continue; }
             let Ok(obj) = serde_json::from_str::<serde_json::Value>(&line) else { continue };
-            let ts = obj["ts"].as_u64().unwrap_or(0);
-            let stream = obj["stream"].as_str().unwrap_or("").to_string();
-            self.pending = Some((ts, stream, obj["data"].clone()));
+            self.pending = if self.analytics {
+                let ts = obj["ts_ms"].as_u64().unwrap_or(0);
+                Some((ts, "polymarket".to_string(), obj))
+            } else {
+                let ts = obj["ts"].as_u64().unwrap_or(0);
+                let stream = obj["stream"].as_str().unwrap_or("").to_string();
+                Some((ts, stream, obj["data"].clone()))
+            };
             return;
         }
     }
@@ -1143,20 +1257,28 @@ fn tail_new_lines(
     taker: &mut taker::Taker,
     labels: &HashMap<i64, String>,
 ) -> std::io::Result<()> {
-    // Deterministic file order for tie-breaking equal timestamps.
-    let mut paths: Vec<std::path::PathBuf> = std::fs::read_dir(dir)?
+    // Deterministic file order for tie-breaking equal timestamps. The
+    // analytics subdirectory (recorded Polymarket samples) joins the same
+    // merge: its samples are events like any other, which is exactly what
+    // makes venue-shock behavior identical across live tail and rebuild.
+    let is_ndjson = |p: &std::path::PathBuf| p.extension().and_then(|e| e.to_str()) == Some("ndjson");
+    let mut paths: Vec<(std::path::PathBuf, bool)> = std::fs::read_dir(dir)?
         .flatten()
         .map(|e| e.path())
-        .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("ndjson"))
+        .filter(is_ndjson)
+        .map(|p| (p, false))
         .collect();
+    if let Ok(entries) = std::fs::read_dir(std::path::Path::new(dir).join("analytics")) {
+        paths.extend(entries.flatten().map(|e| e.path()).filter(is_ndjson).map(|p| (p, true)));
+    }
     paths.sort();
 
     let mut cursors: Vec<TailCursor> = Vec::new();
-    for path in paths {
+    for (path, analytics) in paths {
         let len = std::fs::metadata(&path)?.len();
         let offset = offsets.get(&path).copied().unwrap_or(0);
         if len <= offset { continue; }
-        cursors.push(TailCursor::open(path, offset)?);
+        cursors.push(TailCursor::open(path, offset, analytics)?);
     }
 
     // K-way merge: always consume the globally oldest pending line.
@@ -1296,6 +1418,8 @@ mod tests {
                 base_spread: 0.02, post_goal_mult: 3.0, endgame_mult: 1.5,
                 quote_refresh_secs: 5, offer_expiry_secs: 30,
                 divergence_threshold: 0.05, divergence_mult: 2.0,
+                venue_shock_theta: 0.08, venue_shock_fair_quiet: 0.03,
+                venue_shock_mult: 3.0,
             },
             crate::config::RiskConfig {
                 capital_usdc: 1000.0, max_exposure_pct: 0.10,
@@ -1314,6 +1438,50 @@ mod tests {
             .map(|e| (e.fixture_id, e.timestamp_ms)).collect();
         assert_eq!(order, vec![(1, 100), (2, 200), (1, 300)],
             "events must interleave by recorder timestamp, not by file");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn test_tail_merges_analytics_pm_samples() {
+        // Polymarket samples live in the analytics/ subdirectory in a flat
+        // schema — the tail scan must pick them up and route them through
+        // the engine as "polymarket" events (here: visible as venue prices).
+        let dir = "/tmp/test_tail_analytics_merge";
+        let _ = std::fs::remove_dir_all(dir);
+        std::fs::create_dir_all(format!("{dir}/analytics")).unwrap();
+        let goal = |fid: i64, ts: u64, h: u8, a: u8| format!(
+            "{{\"stream\":\"scores\",\"ts\":{ts},\"data\":{{\"FixtureId\":{fid},\"Ts\":{ts},\"Action\":\"goal\",\"Seq\":1,\"StatusId\":2,\"Stats\":{{\"1\":{h},\"2\":{a}}}}}}}\n"
+        );
+        std::fs::write(format!("{dir}/7_x.ndjson"), goal(7, 100, 1, 0)).unwrap();
+        std::fs::write(
+            format!("{dir}/analytics/pm-samples-2026-07-05.ndjson"),
+            "{\"ts_ms\":150,\"fixture_id\":7,\"minute\":10,\"score\":[1,0],\"in_running\":true,\"fair\":[0.5,0.3,0.2],\"half_spread\":null,\"pm\":[0.52,0.29,0.19],\"pm_top\":[null,null,null]}\n",
+        ).unwrap();
+
+        let engine = Arc::new(RwLock::new(engine::Engine::new(
+            crate::config::QuotingConfig {
+                base_spread: 0.02, post_goal_mult: 3.0, endgame_mult: 1.5,
+                quote_refresh_secs: 5, offer_expiry_secs: 30,
+                divergence_threshold: 0.05, divergence_mult: 2.0,
+                venue_shock_theta: 0.08, venue_shock_fair_quiet: 0.03,
+                venue_shock_mult: 3.0,
+            },
+            crate::config::RiskConfig {
+                capital_usdc: 1000.0, max_exposure_pct: 0.10,
+                yellow_threshold_pct: 0.7, red_threshold_pct: 0.9,
+                circuit_breaker_pct: 0.2,
+            },
+        )));
+        let mut taker = taker::Taker::new(crate::config::TakerConfig {
+            trade_probability: 0.0, min_stake_usdc: 1.0, max_stake_usdc: 2.0, seed: 1,
+        });
+        let mut offsets = HashMap::new();
+        tail_new_lines(dir, &mut offsets, &engine, &mut taker, &HashMap::new()).unwrap();
+
+        let eng = engine.read().unwrap();
+        let pm = eng.polymarket(7).expect("PM sample must reach the engine via the tail merge");
+        assert!((pm.home - 0.52).abs() < 1e-9);
+        assert_eq!(pm.sampled_at_ms, 150);
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

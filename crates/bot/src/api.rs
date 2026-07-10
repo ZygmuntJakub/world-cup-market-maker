@@ -213,6 +213,7 @@ struct MultipliersDto {
     danger: f64,
     phase: f64,
     divergence: f64,
+    venue_shock: f64,
     total: f64,
 }
 
@@ -231,6 +232,7 @@ impl From<&MarketQuote> for QuoteDto {
                 danger: q.multipliers.danger,
                 phase: q.multipliers.phase,
                 divergence: q.multipliers.divergence,
+                venue_shock: q.multipliers.venue_shock,
                 total: q.multipliers.total,
             },
         }
@@ -498,6 +500,7 @@ fn tape_kind_str(kind: TapeKind) -> &'static str {
         TapeKind::Verified => "verified",
         TapeKind::VerifyFailed => "verify_failed",
         TapeKind::Notarised => "notarised",
+        TapeKind::VenueShock => "venue_shock",
     }
 }
 
@@ -732,6 +735,9 @@ mod tests {
             offer_expiry_secs: 30,
             divergence_threshold: 0.05,
             divergence_mult: 2.0,
+            venue_shock_theta: 0.08,
+            venue_shock_fair_quiet: 0.03,
+            venue_shock_mult: 3.0,
         }
     }
 
