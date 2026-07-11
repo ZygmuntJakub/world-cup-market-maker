@@ -15,3 +15,8 @@ scripts/sniper/__pycache__/
 scripts/analysis/output/dashboard-data-cache.json
 scan-journal.ndjson
 paper-plans.ndjson
+scripts/sniper/arm-state.json
+scripts/sniper/arm-journal.ndjson
+scripts/sniper/KILL
+scripts/sniper/*.ndjson
+.env

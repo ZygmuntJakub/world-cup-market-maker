@@ -27,10 +27,16 @@ from __future__ import annotations
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
+import dataclasses
 import json
+import os
 import re
+import sys
+import threading
 import time
 import urllib.request
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "vendor"))
 
 from execution import (
     Book, LegRequest, decimal, prepare_equal_payout_plan,
@@ -234,6 +240,144 @@ def fetch_books(token_ids: list[str]):
     return out
 
 
+# ── WebSocket feed ────────────────────────────────────────────────────────────
+
+WS_URL = "wss://ws-subscriptions-clob.polymarket.com/ws/market"
+WS_SUB_CHUNK = 100        # assets per subscription/connection
+WS_IDLE_TIMEOUT = 30.0    # silent-stall guard: ESTAB-but-dead is a real failure mode
+WS_RESYNC_SECS = 120.0    # periodic REST resync heals any missed deltas
+
+
+class WsFeed:
+    """Push-based top-of-book mirror of the CLOB market channel.
+
+    `book` events replace a token's ask side wholesale; `price_change`
+    events patch individual levels. Static order constraints (tick size,
+    minimum order size) don't travel over the socket, so they're seeded
+    from one REST snapshot and reattached to every rebuilt Book.
+
+    Under the delta protocol, silence means "unchanged", not "stale" —
+    `snapshot()` therefore re-stamps books to the snapshot instant while
+    the connection is demonstrably alive (fresh message or ping within
+    WS_IDLE_TIMEOUT). Every armed decision still re-checks books over REST
+    at decision time, so this re-stamping only widens the *candidate*
+    funnel, never the money gate.
+    """
+
+    def __init__(self, tokens: list[str], seed_books: dict[str, Book]):
+        self.tokens = tokens
+        self.static = {t: (b.tick_size, b.min_order_size) for t, b in seed_books.items()}
+        self.lock = threading.Lock()
+        self.books: dict[str, Book] = dict(seed_books)
+        self.asks_raw: dict[str, dict] = {
+            t: {str(l.price): str(l.size) for l in b.asks} for t, b in seed_books.items()
+        }
+        self.last_msg = {i: 0.0 for i in range(0, len(tokens), WS_SUB_CHUNK)}
+        self.dirty = threading.Event()
+        self.updates = 0
+
+    def _rebuild(self, token: str, ts_ms: int, book_hash: str):
+        static = self.static.get(token)
+        if not static:
+            return
+        asks = [{"price": p, "size": s} for p, s in self.asks_raw.get(token, {}).items()
+                if float(s) > 0]
+        if not asks:
+            return
+        raw = {"asset_id": token, "asks": asks, "tick_size": str(static[0]),
+               "min_order_size": str(static[1]), "timestamp": ts_ms, "hash": book_hash}
+        try:
+            book = Book.parse(raw, ts_ms)
+        except (ValueError, TypeError):
+            return
+        with self.lock:
+            self.books[token] = book
+        self.updates += 1
+        self.dirty.set()
+
+    def _apply(self, msg: dict):
+        et = msg.get("event_type")
+        token = str(msg.get("asset_id", ""))
+        if token not in self.static:
+            return
+        ts_ms = int(time.time() * 1000)
+        if et == "book":
+            self.asks_raw[token] = {
+                str(l.get("price")): str(l.get("size"))
+                for l in (msg.get("asks") or msg.get("sells") or [])
+            }
+            self._rebuild(token, ts_ms, str(msg.get("hash", "")))
+        elif et == "price_change":
+            side_updates = msg.get("changes") or []
+            asks = self.asks_raw.setdefault(token, {})
+            touched = False
+            for ch in side_updates:
+                if str(ch.get("side", "")).upper() != "SELL":
+                    continue
+                price, size = str(ch.get("price")), str(ch.get("size", "0"))
+                if float(size) <= 0:
+                    asks.pop(price, None)
+                else:
+                    asks[price] = size
+                touched = True
+            if touched:
+                self._rebuild(token, ts_ms, str(msg.get("hash", "")) or "ws-delta")
+
+    async def _run_conn(self, conn_idx: int, assets: list[str]):
+        import asyncio
+        import websockets
+        while True:
+            try:
+                async with websockets.connect(WS_URL, ping_interval=10, max_size=2**23) as ws:
+                    await ws.send(json.dumps({"assets_ids": assets, "type": "market"}))
+                    while True:
+                        raw = await asyncio.wait_for(ws.recv(), timeout=WS_IDLE_TIMEOUT)
+                        self.last_msg[conn_idx] = time.time()
+                        msgs = json.loads(raw)
+                        for m in (msgs if isinstance(msgs, list) else [msgs]):
+                            self._apply(m)
+            except Exception as e:
+                print(f"WS[{conn_idx}] {type(e).__name__}: {e} — reconnecting in 2s")
+                await asyncio.sleep(2)
+
+    def start(self):
+        import asyncio
+
+        def runner():
+            async def all_conns():
+                chunks = [self.tokens[i:i + WS_SUB_CHUNK]
+                          for i in range(0, len(self.tokens), WS_SUB_CHUNK)]
+                await asyncio.gather(*(self._run_conn(i, c) for i, c in enumerate(chunks)))
+            asyncio.run(all_conns())
+
+        threading.Thread(target=runner, daemon=True, name="ws-feed").start()
+
+        def resync():
+            while True:
+                time.sleep(WS_RESYNC_SECS)
+                fresh = fetch_books(self.tokens)
+                with self.lock:
+                    for t, b in fresh.items():
+                        self.books[t] = b
+                        self.asks_raw[t] = {str(l.price): str(l.size) for l in b.asks}
+                self.dirty.set()
+
+        threading.Thread(target=resync, daemon=True, name="ws-resync").start()
+
+    def alive(self) -> bool:
+        now = time.time()
+        return any(now - t < WS_IDLE_TIMEOUT for t in self.last_msg.values())
+
+    def snapshot(self) -> dict[str, Book]:
+        now_ms = int(time.time() * 1000)
+        restamp = self.alive()
+        with self.lock:
+            if restamp:
+                return {t: dataclasses.replace(b, sampled_at_ms=now_ms)
+                        for t, b in self.books.items()}
+            return dict(self.books)
+
+
 # ── Relation evaluation ───────────────────────────────────────────────────────
 
 def evaluate(relations, books, markets):
@@ -327,7 +471,21 @@ def main() -> None:
     ap.add_argument("--max-book-age-ms", type=int, default=1500)
     ap.add_argument("--max-interleg-skew-ms", type=int, default=250)
     ap.add_argument("--cooldown-secs", type=float, default=60.0)
+    ap.add_argument("--ws", action="store_true",
+                    help="push-based reads via the CLOB market WebSocket "
+                         "(~0.1-0.3s detection vs ~2s REST polling)")
+    ap.add_argument("--arm", action="store_true",
+                    help="submit real FOK orders for confirmed plans (requires "
+                         "PM_PRIVATE_KEY/PM_FUNDER env; fail-closed otherwise)")
     args = ap.parse_args()
+
+    armed = None
+    if args.arm:
+        from arm import ArmedExecutor, ArmRefused
+        try:
+            armed = ArmedExecutor()
+        except ArmRefused as e:
+            raise SystemExit(f"--arm refused: {e}")
 
     markets, relations = discover(args.slugs)
     if not markets or not relations:
@@ -344,12 +502,30 @@ def main() -> None:
     n_partial = 0
     locked_profit = 0.0
     last_plan = {}
+
+    feed = None
+    if args.ws:
+        seed = fetch_books(tokens)
+        if not seed:
+            raise SystemExit("WS mode needs one REST seed snapshot; got none")
+        feed = WsFeed(tokens, seed)
+        feed.start()
+        print(f"WS feed started: {len(seed)} seeded books, "
+              f"{(len(tokens) + WS_SUB_CHUNK - 1) // WS_SUB_CHUNK} connections")
+
     paper = open(args.paper_out, "a") if args.paper_out else None
     try:
         with open(args.out, "a") as journal:
             while True:
                 t0 = time.time()
-                books = fetch_books(tokens)
+                if feed is not None:
+                    # Event-driven: wake on any book change, or at worst
+                    # after one polling interval (resync/heartbeat path).
+                    feed.dirty.wait(timeout=args.interval)
+                    feed.dirty.clear()
+                    books = feed.snapshot()
+                else:
+                    books = fetch_books(tokens)
                 now_ms = int(time.time() * 1000)
                 for hit in evaluate(relations, books, markets):
                     hit["ts_ms"] = now_ms
@@ -400,6 +576,28 @@ def main() -> None:
                     if plan is None:
                         continue
 
+                    if armed is not None:
+                        # Live path: submit at once — the venue's own sports
+                        # delay applies server-side; sleeping here first would
+                        # pay that delay twice.
+                        live_result = armed.execute(plan, markets)
+                        paper.write(json.dumps({
+                            "mode": "live", "initial_edge": hit["edge"],
+                            **plan.as_dict(), "live_result": live_result,
+                        }) + "\n")
+                        paper.flush()
+                        last_plan[key] = prepared_at_ms
+                        n_plans += 1
+                        if live_result.get("outcome") == "complete":
+                            locked_profit += float(plan.locked_profit_usdc)
+                        elif live_result.get("outcome") == "partial":
+                            n_partial += 1
+                        print(f"LIVE {plan.plan_id} outcome={live_result.get('outcome')} "
+                              f"locked=${locked_profit:.2f}")
+                        if live_result.get("killed"):
+                            raise SystemExit("kill switch engaged — stopping scanner")
+                        continue
+
                     # Preserve signal-time limits, then test them against the
                     # book after Polymarket's sports-order delay. Repricing at
                     # the later snapshot would add impossible hindsight.
@@ -437,10 +635,11 @@ def main() -> None:
                     )
                 n_cycles += 1
                 if n_cycles % 60 == 0:
+                    ws_note = f" ws_updates={feed.updates} ws_alive={feed.alive()}" if feed else ""
                     print(
                         f"[{n_cycles} cycles] books={len(books)}/{len(tokens)} "
                         f"violations={n_hits} paper_plans={n_plans} "
-                        f"partials={n_partial} paper_locked=${locked_profit:.2f}"
+                        f"partials={n_partial} paper_locked=${locked_profit:.2f}{ws_note}"
                     )
                 if args.once:
                     print(
@@ -448,7 +647,9 @@ def main() -> None:
                         f"books={len(books)}/{len(tokens)}"
                     )
                     break
-                time.sleep(max(0.0, args.interval - (time.time() - t0)))
+                if feed is None:
+                    # REST pacing; WS mode is event-driven via dirty.wait().
+                    time.sleep(max(0.0, args.interval - (time.time() - t0)))
     finally:
         if paper is not None:
             paper.close()
