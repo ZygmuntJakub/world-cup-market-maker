@@ -1,7 +1,11 @@
 target/
 config.toml
 notary-keypair.json
-recordings/
+# All recordings stay local except the committed sample match below —
+# it makes `--replay` work from a fresh clone (see recordings/README.md).
+recordings/*
+!recordings/README.md
+!recordings/18172280_Netherlands_vs_Morocco.ndjson
 scripts/node_modules/
 scripts/txline-tokens.toml
 dashboard/node_modules/
