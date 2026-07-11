@@ -13,6 +13,39 @@ pub struct Config {
     /// Optional — read-only Polymarket polling, on by default.
     #[serde(default)]
     pub polymarket: PolymarketConfig,
+    /// Order preparation and submission policy. Disabled and dry-run by default.
+    #[serde(default)]
+    pub execution: ExecutionConfig,
+}
+
+#[derive(Debug, Deserialize, Clone)]
+#[serde(default)]
+pub struct ExecutionConfig {
+    pub enabled: bool,
+    /// Live submission remains unavailable until an authenticated adapter is configured.
+    pub dry_run: bool,
+    /// Operational emergency stop. This wins over every other setting.
+    pub kill_switch: bool,
+    pub max_order_usdc: f64,
+    pub max_batch_usdc: f64,
+    pub max_orphan_loss_usdc: f64,
+    pub max_book_age_secs: u64,
+    pub min_edge_bps: u32,
+}
+
+impl Default for ExecutionConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            dry_run: true,
+            kill_switch: false,
+            max_order_usdc: 10.0,
+            max_batch_usdc: 25.0,
+            max_orphan_loss_usdc: 10.0,
+            max_book_age_secs: 5,
+            min_edge_bps: 100,
+        }
+    }
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -26,8 +59,10 @@ pub struct TxLineConfig {
 pub struct RiskConfig {
     pub capital_usdc: f64,
     pub max_exposure_pct: f64,
+    /// Yellow/red are utilization fractions of `max_exposure_pct` (0..1).
     pub yellow_threshold_pct: f64,
     pub red_threshold_pct: f64,
+    /// Absolute fraction of capital reserved for catastrophic exposure.
     pub circuit_breaker_pct: f64,
 }
 
@@ -162,8 +197,56 @@ impl Config {
     pub fn from_file(path: &str) -> Result<Self, crate::error::BotError> {
         let contents = std::fs::read_to_string(path)
             .map_err(|e| crate::error::BotError::Config(e.to_string()))?;
-        toml::from_str(&contents)
-            .map_err(|e| crate::error::BotError::Config(e.to_string()))
+        let config: Self = toml::from_str(&contents)
+            .map_err(|e| crate::error::BotError::Config(e.to_string()))?;
+        config.validate()?;
+        Ok(config)
+    }
+
+    fn validate(&self) -> Result<(), crate::error::BotError> {
+        let invalid = |message: &str| Err(crate::error::BotError::Config(message.into()));
+        if !self.risk.capital_usdc.is_finite() || self.risk.capital_usdc <= 0.0 {
+            return invalid("risk.capital_usdc must be positive and finite");
+        }
+        if !self.risk.max_exposure_pct.is_finite()
+            || !(0.0..=1.0).contains(&self.risk.max_exposure_pct)
+            || self.risk.max_exposure_pct == 0.0
+        {
+            return invalid("risk.max_exposure_pct must be in (0, 1]");
+        }
+        if !(0.0..=1.0).contains(&self.risk.yellow_threshold_pct)
+            || !(self.risk.yellow_threshold_pct..=1.0).contains(&self.risk.red_threshold_pct)
+        {
+            return invalid("risk utilization thresholds must satisfy 0 <= yellow <= red <= 1");
+        }
+        if !self.risk.circuit_breaker_pct.is_finite()
+            || self.risk.circuit_breaker_pct < self.risk.max_exposure_pct
+            || self.risk.circuit_breaker_pct > 1.0
+        {
+            return invalid("risk.circuit_breaker_pct must be between max exposure and 1");
+        }
+        if !self.taker.trade_probability.is_finite()
+            || !(0.0..=1.0).contains(&self.taker.trade_probability)
+            || !self.taker.min_stake_usdc.is_finite()
+            || !self.taker.max_stake_usdc.is_finite()
+            || self.taker.min_stake_usdc <= 0.0
+            || self.taker.max_stake_usdc < self.taker.min_stake_usdc
+        {
+            return invalid("taker probability/stake bounds are invalid");
+        }
+        let execution = &self.execution;
+        if !execution.max_order_usdc.is_finite()
+            || !execution.max_batch_usdc.is_finite()
+            || !execution.max_orphan_loss_usdc.is_finite()
+            || execution.max_order_usdc <= 0.0
+            || execution.max_batch_usdc < execution.max_order_usdc
+            || execution.max_orphan_loss_usdc <= 0.0
+            || execution.max_orphan_loss_usdc > execution.max_batch_usdc
+            || execution.max_book_age_secs == 0
+        {
+            return invalid("execution limits must be positive, finite, and internally ordered");
+        }
+        Ok(())
     }
 }
 
@@ -212,5 +295,39 @@ mod tests {
         assert_eq!(config.web.port, 3000);
         assert!((config.taker.trade_probability - 0.15).abs() < 1e-9);
         assert_eq!(config.taker.seed, 42);
+    }
+
+    #[test]
+    fn test_config_validation_rejects_unreachable_risk_thresholds() {
+        let mut config: Config = toml::from_str(r#"
+            [txline]
+            jwt = "x"
+            api_token = "x"
+            base_url = "https://example.com"
+            [risk]
+            capital_usdc = 1000.0
+            max_exposure_pct = 0.10
+            yellow_threshold_pct = 0.70
+            red_threshold_pct = 0.90
+            circuit_breaker_pct = 0.05
+            [quoting]
+            base_spread = 0.02
+            post_goal_mult = 3.0
+            endgame_mult = 1.5
+            quote_refresh_secs = 5
+            offer_expiry_secs = 30
+            divergence_threshold = 0.05
+            divergence_mult = 2.0
+            [web]
+            port = 3000
+            [taker]
+            trade_probability = 0.1
+            min_stake_usdc = 1.0
+            max_stake_usdc = 2.0
+            seed = 1
+        "#).unwrap();
+        assert!(config.validate().is_err());
+        config.risk.circuit_breaker_pct = 0.20;
+        assert!(config.validate().is_ok());
     }
 }

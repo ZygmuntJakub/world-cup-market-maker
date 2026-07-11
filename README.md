@@ -109,6 +109,40 @@ For UI iteration, `npm run dev` starts a hot-reloading Vite dev server on
 to a bot running on `:3000` — no CORS setup needed, just run the bot and
 `npm run dev` side by side.
 
+## Polymarket shadow executor
+
+`scripts/sniper/live_scan.py` scans logical cross-market relations and feeds
+only depth-fillable candidates into a fail-closed shadow executor. It reads
+both YES and NO books, uses each book's tick and minimum share size, applies
+the market's fee schedule, prices a configurable slippage buffer, and reserves
+the full basket cost as orphan risk because Polymarket batches are not atomic.
+
+Sports taker orders are evaluated on a second snapshot after the venue's
+one-second delay. Each FOK leg is simulated independently, so mixed-fill losses
+are recorded instead of being counted as arbitrage profit.
+
+```bash
+cd scripts/sniper
+python3 live_scan.py \
+  --slugs fifwc-nor-eng-2026-07-11 fifwc-arg-che-2026-07-11 \
+  --paper-out paper-plans.ndjson
+
+python3 shadow_report.py paper-plans.ndjson
+```
+
+The profitability gate defaults to `NO-GO` until at least 100 unique shadow
+attempts across 30 fixtures have a positive event-clustered 95% bootstrap lower
+bound and no partial batch fills.
+The existing recorded sample currently produces zero persistence-filtered
+catches at the configured two-cent threshold; it is research evidence, not a
+profit claim.
+
+No authenticated submission adapter is enabled. Any future adapter must use
+CLOB V2, persist signed requests before POST, reconcile mixed batch responses
+through the user stream plus REST, maintain the heartbeat dead-man switch, and
+pass `scripts/sniper/compliance.py`. Polymarket currently classifies Poland as
+close-only, so opening positions from a Polish IP must remain blocked.
+
 ## Pricing model
 
 - **Fair value:** Poisson goal model. Pre-match λ (home/away scoring rate) is

@@ -9,8 +9,10 @@ base_url  = "https://txline-dev.txodds.com"
 [risk]
 capital_usdc         = 1000.0
 max_exposure_pct     = 0.10
+# Yellow/red are fractions of the normal 10% exposure budget.
 yellow_threshold_pct = 0.70
 red_threshold_pct    = 0.90
+# Catastrophic absolute exposure threshold (normally unreachable via risk gate).
 circuit_breaker_pct  = 0.20
 
 [quoting]
@@ -33,6 +35,18 @@ min_stake_usdc    = 5.0
 max_stake_usdc    = 50.0
 # RNG seed — fixed so a replayed demo reproduces the same trade sequence.
 seed              = 42
+
+# Polymarket execution policy. Order preparation is fail-closed and dry-run;
+# authenticated signing/submission is intentionally a separate adapter.
+[execution]
+enabled           = false
+dry_run           = true
+kill_switch       = false
+max_order_usdc    = 10.0
+max_batch_usdc    = 25.0
+max_orphan_loss_usdc = 10.0
+max_book_age_secs = 5
+min_edge_bps      = 100
 
 # On-chain settlement verification (optional — these are the defaults).
 # After each game_finalised settlement the bot proves the final score

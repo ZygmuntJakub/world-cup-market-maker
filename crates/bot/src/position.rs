@@ -276,12 +276,19 @@ impl PositionManager {
         self.exposure_pct() >= cfg.circuit_breaker_pct
     }
 
-    /// Exposure level: None / Yellow / Red — for dashboard and quote sizing.
+    /// Exposure level relative to normal risk capacity. Yellow/red config
+    /// values are utilization fractions of `max_exposure_pct`; the circuit
+    /// breaker remains an absolute fraction of capital.
     pub fn exposure_level(&self, cfg: &RiskConfig) -> ExposureLevel {
         let pct = self.exposure_pct();
+        let utilization = if cfg.max_exposure_pct > 0.0 {
+            pct / cfg.max_exposure_pct
+        } else {
+            f64::INFINITY
+        };
         if pct >= cfg.circuit_breaker_pct { ExposureLevel::CircuitBreaker }
-        else if pct >= cfg.red_threshold_pct { ExposureLevel::Red }
-        else if pct >= cfg.yellow_threshold_pct { ExposureLevel::Yellow }
+        else if utilization >= cfg.red_threshold_pct { ExposureLevel::Red }
+        else if utilization >= cfg.yellow_threshold_pct { ExposureLevel::Yellow }
         else { ExposureLevel::Green }
     }
 }
@@ -422,6 +429,17 @@ mod tests {
         let mut pm = PositionManager::new(1000.0);
         pm.apply_fill(&test_fill(Leg::Home, Direction::Long, 0.50, 50.0)); // 5%
         assert_eq!(pm.exposure_level(&test_risk()), ExposureLevel::Green);
+    }
+
+    #[test]
+    fn test_exposure_levels_use_normal_limit_utilization() {
+        let mut yellow = PositionManager::new(1000.0);
+        yellow.apply_fill(&test_fill(Leg::Home, Direction::Long, 0.50, 75.0));
+        assert_eq!(yellow.exposure_level(&test_risk()), ExposureLevel::Yellow);
+
+        let mut red = PositionManager::new(1000.0);
+        red.apply_fill(&test_fill(Leg::Home, Direction::Long, 0.50, 95.0));
+        assert_eq!(red.exposure_level(&test_risk()), ExposureLevel::Red);
     }
 
     #[test]

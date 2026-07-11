@@ -26,7 +26,6 @@ from detector import BasketQuote, detect
 
 MIN_NET_EDGE = 0.02
 MAX_BASKET_USDC = 50.0
-COOLDOWN_MS = 60_000  # one shot per window per fixture
 
 
 def load(data_dir: str):
@@ -54,42 +53,46 @@ def load(data_dir: str):
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--data-dir", default="recordings/analytics")
-    ap.add_argument("--require-persistence", action="store_true", default=True,
-                    help="only count opportunities still present one sample later")
+    ap.add_argument("--require-persistence", action=argparse.BooleanOptionalAction, default=True,
+                    help="require an executable next snapshot (default: true)")
     args = ap.parse_args()
 
     per_fix = load(args.data_dir)
     catches = []
     for fid, samples in per_fix.items():
-        last_fire = 0
+        in_window = False
         for i, (ts, asks, sizes, in_running) in enumerate(samples):
-            if ts - last_fire < COOLDOWN_MS:
-                continue
             opp = detect(BasketQuote(asks=asks, ask_sizes=sizes),
                          MIN_NET_EDGE, MAX_BASKET_USDC)
             if opp is None:
+                in_window = False
                 continue
+            if in_window:
+                continue
+            in_window = True
             # Reaction-latency filter: we act ~1-2s after seeing it; require
             # the NEXT sample (2-6s later) to still show a net-positive
             # basket at the then-current asks — else assume we missed.
-            if i + 1 < len(samples):
+            if args.require_persistence:
+                if i + 1 >= len(samples):
+                    continue
                 ts2, asks2, sizes2, _ = samples[i + 1]
-                if ts2 - ts <= 15_000:
-                    opp2 = detect(BasketQuote(asks=asks2, ask_sizes=sizes2),
-                                  0.0, MAX_BASKET_USDC)
-                    if opp2 is None:
-                        continue  # gone before we could realistically fill
-                    opp = opp2 if opp2.net_profit < opp.net_profit else opp
+                if ts2 - ts > 15_000:
+                    continue
+                opp2 = detect(BasketQuote(asks=asks2, ask_sizes=sizes2),
+                              0.0, MAX_BASKET_USDC)
+                if opp2 is None:
+                    continue  # gone before we could realistically fill
+                opp = opp2 if opp2.net_profit < opp.net_profit else opp
             catches.append((fid, ts, in_running, opp))
-            last_fire = ts
 
     print(f"fee-aware catches (edge≥{MIN_NET_EDGE*100:.0f}c, basket≤${MAX_BASKET_USDC:.0f}, "
           f"persistence-filtered): {len(catches)}")
     total = sum(o.net_profit for _, _, _, o in catches)
     for fid, ts, inr, o in catches:
         print(f"  fixture={fid} in_running={inr} {o}")
-    print(f"TOTAL simulated net profit: +{total:.2f} USDC over the recorded sample "
-          f"(~2 weeks of matches)")
+    print(f"TOTAL optimistic top-of-book profit: +{total:.2f} USDC over the recorded sample "
+          f"(~2 weeks; not proof of fill under the venue's 1s sports delay)")
 
 
 if __name__ == "__main__":

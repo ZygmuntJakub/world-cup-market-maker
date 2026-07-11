@@ -2,6 +2,7 @@ mod api;
 mod config;
 mod engine;
 mod error;
+mod executor;
 mod model;
 mod notary;
 mod position;
@@ -75,6 +76,16 @@ async fn main() -> anyhow::Result<()> {
 
     let args = Args::parse();
     let cfg = Config::from_file(&args.config)?;
+    if cfg.execution.enabled && !cfg.execution.dry_run {
+        anyhow::bail!(
+            "live Polymarket execution is unavailable: shadow gate, reconciliation, and geographic eligibility must pass first"
+        );
+    }
+    if cfg.execution.enabled {
+        tracing::warn!(
+            "Polymarket execution policy is dry-run only; use scripts/sniper/live_scan.py for shadow attempts"
+        );
+    }
     tracing::info!("Bot starting — capital {} USDC", cfg.risk.capital_usdc);
 
     if let Some(replay_path) = args.replay {

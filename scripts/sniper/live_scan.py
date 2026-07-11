@@ -6,13 +6,15 @@ violation net of taker fees — plus near-misses for calibration. This is the
 measurement pass that decides whether the $100 executor gets armed and on
 which relation class.
 
-Relations checked (all model-free, pure logic):
+Relations checked (logical under normal settlement; cancellation/abandonment
+rules still require a template-level allowlist before any live execution):
   BASKET     exhaustive partition: sum of best asks < 1 (3-way, halftime,
-             exact-score when the family covers ~all probability mass)
+             exact-score only with an explicit catch-all outcome)
   LADDER     over(t1) ⊇ over(t2) for t1<t2: violated when bid(t2) > ask(t1)
   ADVANCE    win90 ≤ advance ≤ win90 + draw (both directions, via NO leg)
 
-Fee model: Sports taker, fee = shares · 0.05 · p · (1−p) per leg.
+Fee model: each market's current Gamma fee schedule, with a conservative 5%
+fallback when metadata is absent.
 
 Usage:
   python3 live_scan.py --slugs fifwc-nor-eng-2026-07-11 fifwc-arg-che-2026-07-11 \
@@ -24,11 +26,16 @@ Read-only: no keys, no orders. Runs anywhere with outbound HTTPS.
 from __future__ import annotations
 
 import argparse
-import itertools
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import json
 import re
 import time
 import urllib.request
+
+from execution import (
+    Book, LegRequest, decimal, prepare_equal_payout_plan,
+    simulate_delayed_fok_batch,
+)
 
 GAMMA = "https://gamma-api.polymarket.com"
 CLOB = "https://clob.polymarket.com"
@@ -38,8 +45,8 @@ SUB_EVENTS = ["", "-more-markets", "-exact-score", "-total-corners", "-halftime-
 NEAR_MISS = -0.01  # journal anything within 1c of profitability, for calibration
 
 
-def fee(p: float) -> float:
-    return FEE_RATE * p * (1.0 - p)
+def fee(p: float, rate: float = FEE_RATE) -> float:
+    return rate * p * (1.0 - p)
 
 
 def http_json(url: str, payload=None):
@@ -75,14 +82,21 @@ def discover(base_slugs: list[str]):
                     continue
                 try:
                     ids = json.loads(m["clobTokenIds"])
-                    token, no_token = ids[0], (ids[1] if len(ids) > 1 else None)
+                    token, no_token = ids[0], ids[1]
                     outcome0 = json.loads(m.get("outcomes", '["Yes"]'))[0]
                 except Exception:
                     continue
                 q = m.get("question", "")
-                markets[token] = {"question": q, "event": slug, "no_token": no_token,
-                                  "neg_risk": bool(m.get("negRisk")),
-                                  "tick": m.get("orderPriceMinTickSize", 0.01)}
+                schedule = m.get("feeSchedule") or {}
+                # Missing fee metadata is not permission to assume fee-free.
+                # 5% is deliberately conservative versus today's 3% sports rate.
+                fee_rate = float(schedule.get("rate", FEE_RATE)) if m.get("feesEnabled", True) else 0.0
+                common = {"question": q, "event": slug, "yes_token": token,
+                          "no_token": no_token, "neg_risk": bool(m.get("negRisk")),
+                          "condition_id": m.get("conditionId", ""),
+                          "fee_rate": fee_rate}
+                markets[token] = {**common, "outcome": "YES"}
+                markets[no_token] = {**common, "outcome": "NO"}
                 legs.append((q, token, outcome0))
             if legs:
                 by_event[slug] = legs
@@ -93,9 +107,12 @@ def discover(base_slugs: list[str]):
         if slug.endswith(("-halftime-result",)) or not any(slug.endswith(s) for s in SUB_EVENTS[1:]):
             if len(legs) == 3:
                 relations.append({"kind": "BASKET", "event": slug, "tokens": [t for _, t, _ in legs]})
-        if slug.endswith("-exact-score") and len(legs) >= 5:
+        # Exact scores are only exhaustive when an explicit catch-all outcome
+        # is present. A midpoint sum near one is not proof of completeness.
+        has_other_score = any("other" in q.lower() for q, _, _ in legs)
+        if slug.endswith("-exact-score") and len(legs) >= 5 and has_other_score:
             relations.append({"kind": "BASKET", "event": slug, "tokens": [t for _, t, _ in legs],
-                              "mass_check": True})
+                              "exact_score": True})
 
         # ── Ladder families: same question with only the numeric threshold
         # changing, positively-oriented outcome (Yes/Over/team side).
@@ -104,6 +121,10 @@ def discover(base_slugs: list[str]):
         for q, t, o0 in legs:
             if o0 not in ("Yes", "Over"):
                 continue  # unknown orientation — skip rather than guess
+            # Only goal/corner O/U ladders are known to have the required
+            # orientation. Positive handicaps reverse the subset direction.
+            if "O/U" not in q:
+                continue
             m = re.search(r"(\d+(?:\.5))", q)
             if not m:
                 continue
@@ -181,106 +202,109 @@ def discover(base_slugs: list[str]):
 # ── Books ─────────────────────────────────────────────────────────────────────
 
 def fetch_books(token_ids: list[str]):
-    """token_id -> (bid, ask, bid_usdc, ask_usdc) best levels."""
+    """Fetch full, exchange-described books for executable outcome tokens."""
     out = {}
-    for chunk_start in range(0, len(token_ids), 20):
-        chunk = token_ids[chunk_start:chunk_start + 20]
+
+    def fetch_chunk(chunk):
         try:
-            books = http_json(f"{CLOB}/books", [{"token_id": t} for t in chunk])
+            raw_books = http_json(f"{CLOB}/books", [{"token_id": token} for token in chunk])
         except Exception as e:
-            print(f"books fetch: {e}")
-            continue
-        for b in books:
-            tid = b.get("asset_id")
-            bids = b.get("bids") or []
-            asks = b.get("asks") or []
-            best_bid = max(bids, key=lambda l: float(l["price"]), default=None)
-            best_ask = min(asks, key=lambda l: float(l["price"]), default=None)
-            if best_bid and best_ask:
-                bp, ap = float(best_bid["price"]), float(best_ask["price"])
-                out[tid] = (bp, ap,
-                            float(best_bid["size"]) * bp,
-                            float(best_ask["size"]) * ap)
+            return {}, e
+        sampled_at_ms = int(time.time() * 1000)
+        parsed = {}
+        for raw in raw_books:
+            try:
+                book = Book.parse(raw, sampled_at_ms)
+            except (ValueError, TypeError):
+                continue
+            parsed[book.token_id] = book
+        return parsed, None
+
+    chunks = [token_ids[start:start + 20] for start in range(0, len(token_ids), 20)]
+    # Parallel REST batches keep the initial shadow implementation near its
+    # advertised cadence. The production path should still migrate to the
+    # market WebSocket so book deltas and sequence gaps are explicit.
+    with ThreadPoolExecutor(max_workers=min(12, len(chunks) or 1)) as pool:
+        futures = [pool.submit(fetch_chunk, chunk) for chunk in chunks]
+        for future in as_completed(futures):
+            parsed, error = future.result()
+            if error:
+                print(f"books fetch: {error}")
+            out.update(parsed)
     return out
 
 
 # ── Relation evaluation ───────────────────────────────────────────────────────
 
-def evaluate(relations, books):
+def evaluate(relations, books, markets):
     """Yields violation/near-miss records."""
+
+    def outcome_token(yes_token, outcome):
+        meta = markets.get(yes_token)
+        if not meta:
+            return None
+        return meta["yes_token"] if outcome == "YES" else meta["no_token"]
+
+    def candidate(relation, specs, extra=None):
+        actual = [(outcome_token(token, outcome), outcome) for token, outcome in specs]
+        if any(token is None or token not in books for token, _ in actual):
+            return None
+        selected = [books[token] for token, _ in actual]
+        asks = [float(book.asks[0].price) for book in selected]
+        rates = [markets[token]["fee_rate"] for token, _ in actual]
+        edge = 1.0 - sum(asks) - sum(fee(price, rate) for price, rate in zip(asks, rates))
+        if edge <= NEAR_MISS:
+            return None
+        record = {
+            "kind": relation["kind"], "event": relation["event"], "edge": edge,
+            "sum_ask": sum(asks),
+            "min_ask_shares": min(float(book.asks[0].size) for book in selected),
+            "legs": [
+                {"token_id": token, "outcome": outcome, "ask": ask,
+                 "ask_size": float(book.asks[0].size),
+                 "fee_rate": markets[token]["fee_rate"],
+                 "question": markets[token]["question"],
+                 "book_hash": book.book_hash}
+                for (token, outcome), ask, book in zip(actual, asks, selected)
+            ],
+        }
+        if extra:
+            record.update(extra)
+        return record
+
     for r in relations:
         if r["kind"] == "BASKET":
-            quotes = [books.get(t) for t in r["tokens"]]
-            if any(q is None for q in quotes):
-                continue
-            asks = [q[1] for q in quotes]
-            if any(a <= 0 or a >= 1 for a in asks):
-                continue
-            if r.get("mass_check"):
-                mids = sum((q[0] + q[1]) / 2 for q in quotes)
-                if not 0.9 <= mids <= 1.1:
-                    continue
-            edge = 1.0 - sum(asks) - sum(fee(a) for a in asks)
-            if edge > NEAR_MISS:
-                yield {"kind": "BASKET", "event": r["event"], "edge": edge,
-                       "sum_ask": sum(asks), "n_legs": len(asks),
-                       "min_ask_usdc": min(q[3] for q in quotes),
-                       "legs": [[t, "BUY_YES", q[1]] for t, q in zip(r["tokens"], quotes)]}
+            hit = candidate(r, [(token, "YES") for token in r["tokens"]],
+                            {"n_legs": len(r["tokens"])})
+            if hit:
+                yield hit
         elif r["kind"] == "LADDER":
-            lo, hi = books.get(r["lo"]), books.get(r["hi"])
-            if not lo or not hi:
-                continue
-            # violated when bid(hi threshold) > ask(lo threshold)
-            edge = 1.0 - (lo[1] + (1 - hi[0])) - fee(lo[1]) - fee(1 - hi[0])
-            if edge > NEAR_MISS:
-                yield {"kind": "LADDER", "event": r["event"], "edge": edge,
-                       "lo_q": r["lo_q"], "hi_q": r["hi_q"],
-                       "lo_ask": lo[1], "hi_bid": hi[0],
-                       "usdc": min(lo[3], hi[2]),
-                       "legs": [[r["lo"], "BUY_YES", lo[1]], [r["hi"], "BUY_NO", hi[0]]]}
+            hit = candidate(r, [(r["lo"], "YES"), (r["hi"], "NO")],
+                            {"lo_q": r["lo_q"], "hi_q": r["hi_q"]})
+            if hit:
+                yield hit
         elif r["kind"] == "EQUALITY":
-            a, b = books.get(r["a"]), books.get(r["b"])
-            if not a or not b:
-                continue
-            # a == b: profitable both ways when one side's bid clears the
-            # other's ask plus fees (buy cheap YES + buy NO of the rich one).
-            e1 = b[0] - a[1] - fee(a[1]) - fee(1 - b[0])   # buy a, sell b
-            e2 = a[0] - b[1] - fee(b[1]) - fee(1 - a[0])   # buy b, sell a
-            for tag, e, legs in [
-                ("buy-a-sell-b", e1, [[r["a"], "BUY_YES", a[1]], [r["b"], "BUY_NO", b[0]]]),
-                ("buy-b-sell-a", e2, [[r["b"], "BUY_YES", b[1]], [r["a"], "BUY_NO", a[0]]]),
+            for tag, specs in [
+                ("buy-a-no-b", [(r["a"], "YES"), (r["b"], "NO")]),
+                ("buy-b-no-a", [(r["b"], "YES"), (r["a"], "NO")]),
             ]:
-                if e > NEAR_MISS:
-                    yield {"kind": "EQUALITY", "event": r["event"], "edge": e,
-                           "dir": tag, "desc": r["desc"],
-                           "a": (a[0], a[1]), "b": (b[0], b[1]), "legs": legs}
+                hit = candidate(r, specs, {"dir": tag, "desc": r["desc"]})
+                if hit:
+                    yield hit
         elif r["kind"] == "IMPLIES":
-            sub, sup = books.get(r["sub"]), books.get(r["sup"])
-            if not sub or not sup:
-                continue
-            # sub ⟹ sup, so P(sub) ≤ P(sup): violated when bid(sub) > ask(sup)
-            e = sub[0] - sup[1] - fee(sup[1]) - fee(1 - sub[0])
-            if e > NEAR_MISS:
-                yield {"kind": "IMPLIES", "event": r["event"], "edge": e,
-                       "desc": r["desc"], "sub": (sub[0], sub[1]), "sup": (sup[0], sup[1]),
-                       "legs": [[r["sup"], "BUY_YES", sup[1]], [r["sub"], "BUY_NO", sub[0]]]}
+            hit = candidate(r, [(r["sup"], "YES"), (r["sub"], "NO")],
+                            {"desc": r["desc"]})
+            if hit:
+                yield hit
         elif r["kind"] == "ADVANCE":
-            adv, win, draw = books.get(r["adv"]), books.get(r["win"]), books.get(r["draw"])
-            if not adv or not win or not draw:
-                continue
-            # advance >= win90: buy advance + NO(win)
-            e1 = 1.0 - (adv[1] + (1 - win[0])) - fee(adv[1]) - fee(1 - win[0])
-            # advance <= win90+draw: buy win + draw + NO(advance), payoff >= 1
-            cost2 = win[1] + draw[1] + (1 - adv[0])
-            e2 = 1.0 - cost2 - fee(win[1]) - fee(draw[1]) - fee(1 - adv[0])
-            for tag, e, legs in [
-                ("adv>=win", e1, [[r["adv"], "BUY_YES", adv[1]], [r["win"], "BUY_NO", win[0]]]),
-                ("adv<=win+draw", e2, [[r["win"], "BUY_YES", win[1]], [r["draw"], "BUY_YES", draw[1]],
-                                       [r["adv"], "BUY_NO", adv[0]]]),
+            for tag, specs in [
+                ("adv>=win", [(r["adv"], "YES"), (r["win"], "NO")]),
+                ("adv<=win+draw", [(r["win"], "YES"), (r["draw"], "YES"),
+                                    (r["adv"], "NO")]),
             ]:
-                if e > NEAR_MISS:
-                    yield {"kind": "ADVANCE", "event": r["event"], "edge": e,
-                           "bound": tag, "team": r["team"], "legs": legs}
+                hit = candidate(r, specs, {"bound": tag, "team": r["team"]})
+                if hit:
+                    yield hit
 
 
 def main() -> None:
@@ -289,9 +313,25 @@ def main() -> None:
     ap.add_argument("--out", default="scan-journal.ndjson")
     ap.add_argument("--interval", type=float, default=2.0)
     ap.add_argument("--once", action="store_true")
+    ap.add_argument("--paper-out", default="paper-plans.ndjson",
+                    help="confirmed execution plans; empty string disables paper planning")
+    ap.add_argument("--max-plan-usdc", type=float, default=50.0)
+    ap.add_argument("--max-orphan-loss-usdc", type=float, default=10.0,
+                    help="cap if only part of a non-atomic multi-leg batch fills")
+    ap.add_argument("--min-edge", type=float, default=0.01,
+                    help="minimum locked profit per equal-payout share")
+    ap.add_argument("--min-profit-usdc", type=float, default=0.10)
+    ap.add_argument("--slippage-ticks", type=int, default=1)
+    ap.add_argument("--confirm-delay-ms", type=int, default=1100,
+                    help="re-fetch after the sports taker-delay horizon")
+    ap.add_argument("--max-book-age-ms", type=int, default=1500)
+    ap.add_argument("--max-interleg-skew-ms", type=int, default=250)
+    ap.add_argument("--cooldown-secs", type=float, default=60.0)
     args = ap.parse_args()
 
     markets, relations = discover(args.slugs)
+    if not markets or not relations:
+        raise SystemExit("no active markets/relations discovered; refusing an empty scan")
     kinds = {}
     for r in relations:
         kinds[r["kind"]] = kinds.get(r["kind"], 0) + 1
@@ -300,25 +340,118 @@ def main() -> None:
     tokens = list(markets)
     n_cycles = 0
     n_hits = 0
-    with open(args.out, "a") as journal:
-        while True:
-            t0 = time.time()
-            books = fetch_books(tokens)
-            now_ms = int(time.time() * 1000)
-            for hit in evaluate(relations, books):
-                hit["ts_ms"] = now_ms
-                journal.write(json.dumps(hit) + "\n")
-                journal.flush()
-                if hit["edge"] > 0:
+    n_plans = 0
+    n_partial = 0
+    locked_profit = 0.0
+    last_plan = {}
+    paper = open(args.paper_out, "a") if args.paper_out else None
+    try:
+        with open(args.out, "a") as journal:
+            while True:
+                t0 = time.time()
+                books = fetch_books(tokens)
+                now_ms = int(time.time() * 1000)
+                for hit in evaluate(relations, books, markets):
+                    hit["ts_ms"] = now_ms
+                    journal.write(json.dumps(hit) + "\n")
+                    journal.flush()
+                    if hit["edge"] <= 0:
+                        continue
+
                     n_hits += 1
                     print(f"VIOLATION +{hit['edge']*100:.1f}c {hit['kind']} {hit['event']}")
-            n_cycles += 1
-            if n_cycles % 60 == 0:
-                print(f"[{n_cycles} cycles] books={len(books)}/{len(tokens)} "
-                      f"violations so far={n_hits}")
-            if args.once:
-                break
-            time.sleep(max(0.0, args.interval - (time.time() - t0)))
+                    if paper is None:
+                        continue
+                    key = (
+                        hit["event"],
+                        hit["kind"],
+                        tuple(leg["token_id"] for leg in hit["legs"]),
+                    )
+                    if now_ms - last_plan.get(key, 0) < args.cooldown_secs * 1000:
+                        continue
+
+                    leg_tokens = [leg["token_id"] for leg in hit["legs"]]
+                    prepared_at_ms = int(time.time() * 1000)
+                    requests = [
+                        LegRequest(
+                            token_id=leg["token_id"],
+                            fee_rate=decimal(markets[leg["token_id"]]["fee_rate"]),
+                            label=markets[leg["token_id"]]["question"] + " " + leg["outcome"],
+                        )
+                        for leg in hit["legs"]
+                    ]
+                    relation = (
+                        hit.get("desc") or hit.get("bound") or hit.get("dir") or hit["kind"]
+                    )
+                    plan = prepare_equal_payout_plan(
+                        event=hit["event"],
+                        relation=relation,
+                        legs=requests,
+                        books=books,
+                        prepared_at_ms=prepared_at_ms,
+                        max_book_age_ms=args.max_book_age_ms,
+                        max_interleg_skew_ms=args.max_interleg_skew_ms,
+                        max_cost_usdc=args.max_plan_usdc,
+                        max_orphan_loss_usdc=args.max_orphan_loss_usdc,
+                        min_edge_per_share=args.min_edge,
+                        min_profit_usdc=args.min_profit_usdc,
+                        slippage_ticks=args.slippage_ticks,
+                    )
+                    if plan is None:
+                        continue
+
+                    # Preserve signal-time limits, then test them against the
+                    # book after Polymarket's sports-order delay. Repricing at
+                    # the later snapshot would add impossible hindsight.
+                    if args.confirm_delay_ms > 0:
+                        time.sleep(args.confirm_delay_ms / 1000)
+                    confirmed = fetch_books(leg_tokens)
+                    observed_at_ms = int(time.time() * 1000)
+                    shadow = simulate_delayed_fok_batch(
+                        plan,
+                        confirmed,
+                        observed_at_ms=observed_at_ms,
+                        max_book_age_ms=args.max_book_age_ms,
+                        max_interleg_skew_ms=args.max_interleg_skew_ms,
+                    )
+                    record = {
+                        "mode": "shadow",
+                        "initial_edge": hit["edge"],
+                        **plan.as_dict(),
+                        "delayed_result": shadow.as_dict() if shadow else None,
+                    }
+                    paper.write(json.dumps(record) + "\n")
+                    paper.flush()
+                    last_plan[key] = prepared_at_ms
+                    n_plans += 1
+                    if shadow and shadow.outcome == "complete":
+                        locked_profit += float(shadow.locked_profit_usdc)
+                    elif shadow and shadow.outcome == "partial":
+                        n_partial += 1
+                    outcome = shadow.outcome if shadow else "invalid-snapshot"
+                    pnl = shadow.worst_case_pnl_usdc if shadow else 0
+                    print(
+                        f"SHADOW {plan.plan_id} outcome={outcome} "
+                        f"cost<=${plan.worst_cost_usdc:.2f} pnl={pnl:+.2f} "
+                        f"orphan-risk<=${plan.max_orphan_loss_usdc:.2f}"
+                    )
+                n_cycles += 1
+                if n_cycles % 60 == 0:
+                    print(
+                        f"[{n_cycles} cycles] books={len(books)}/{len(tokens)} "
+                        f"violations={n_hits} paper_plans={n_plans} "
+                        f"partials={n_partial} paper_locked=${locked_profit:.2f}"
+                    )
+                if args.once:
+                    print(
+                        f"one-shot cycle completed in {time.time() - t0:.2f}s; "
+                        f"books={len(books)}/{len(tokens)}"
+                    )
+                    break
+                time.sleep(max(0.0, args.interval - (time.time() - t0)))
+    finally:
+        if paper is not None:
+            paper.close()
 
 
 if __name__ == "__main__":

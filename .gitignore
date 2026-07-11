@@ -11,4 +11,7 @@ PROJEKT.md
 MATEMATYKA.md
 docs/superpowers/specs/
 scripts/analysis/__pycache__/
+scripts/sniper/__pycache__/
 scripts/analysis/output/dashboard-data-cache.json
+scan-journal.ndjson
+paper-plans.ndjson
