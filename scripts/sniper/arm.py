@@ -25,8 +25,11 @@ Wallet setup (once, by the human):
 
 from __future__ import annotations
 
+import inspect
 import json
+import logging
 import os
+import string
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -34,6 +37,10 @@ from decimal import Decimal
 from pathlib import Path
 
 from execution import ExecutionPlan
+
+logger = logging.getLogger(__name__)
+_HEX_DIGITS = frozenset(string.hexdigits)
+_BYTES32_ZERO = f"0x{'0' * 64}"
 
 HOST = "https://clob.polymarket.com"
 CHAIN_ID = 137  # Polygon mainnet
@@ -43,6 +50,51 @@ HERE = Path(__file__).resolve().parent
 KILL_FILE = HERE / "KILL"
 STATE_FILE = HERE / "arm-state.json"
 JOURNAL_FILE = HERE / "arm-journal.ndjson"
+
+
+def _normalize_builder_code(raw: str) -> str | None:
+    """Validate and normalize an optional 64-hex bytes32 Polymarket builder code."""
+    value = raw.strip()
+    if not value:
+        return None
+    hex_part = value[2:] if value.lower().startswith("0x") else value
+    if len(hex_part) != 64 or not all(ch in _HEX_DIGITS for ch in hex_part):
+        logger.warning(
+            "Ignoring invalid builder code (%s): expected 64 hex chars (optional 0x prefix)",
+            "PM_BUILDER_CODE/POLYMARKET_BUILDER_CODE",
+        )
+        return None
+    normalized = f"0x{hex_part.lower()}"
+    if normalized == _BYTES32_ZERO:
+        logger.warning("Ignoring all-zero PM_BUILDER_CODE/POLYMARKET_BUILDER_CODE")
+        return None
+    return normalized
+
+
+def _optional_builder_kwargs(client_cls) -> dict:
+    """Return optional BuilderConfig kwargs when PM_BUILDER_CODE or POLYMARKET_BUILDER_CODE is set."""
+    raw = os.environ.get("PM_BUILDER_CODE", "").strip() or os.environ.get("POLYMARKET_BUILDER_CODE", "")
+    normalized = _normalize_builder_code(raw)
+    if not normalized:
+        return {}
+    try:
+        sig = inspect.signature(client_cls)
+    except (TypeError, ValueError):
+        sig = None
+    if sig is not None:
+        accepts_builder = (
+            "builder_config" in sig.parameters
+            or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+        )
+        if not accepts_builder:
+            logger.warning("ClobClient does not accept builder_config; ignoring builder code")
+            return {}
+    try:
+        from py_clob_client_v2.clob_types import BuilderConfig
+    except ImportError:
+        logger.warning("BuilderConfig unavailable in py_clob_client_v2; ignoring builder code")
+        return {}
+    return {"builder_config": BuilderConfig(builder_code=normalized)}
 
 
 class ArmRefused(RuntimeError):
@@ -79,9 +131,11 @@ class ArmedExecutor:
 
         from py_clob_client_v2 import ClobClient  # heavyweight import kept lazy
 
+        builder_kwargs = _optional_builder_kwargs(ClobClient)
         self.client = ClobClient(
             host=HOST, chain_id=CHAIN_ID, key=key,
             signature_type=sig_type, funder=funder,
+            **builder_kwargs,
         )
         creds = self.client.create_or_derive_api_key()
         self.client.set_api_creds(creds)
